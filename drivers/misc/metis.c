@@ -39,6 +39,8 @@
 #include <linux/rcupdate.h>
 #include <linux/sysfs.h>
 #include <linux/cred.h>
+#include <linux/mm.h>
+#include <linux/sched/mm.h>
 
 #include <uapi/linux/metis.h>
 
@@ -47,6 +49,10 @@
 
 #define AID_ROOT   0
 #define AID_SYSTEM 1000
+#define AID_GRAPHICS 1003
+#define AID_APP_START 10000
+#define AID_APP_END   19999
+#define AID_USER_OFFSET 100000
 
 #define MAX_BOOST_DURATION_MS 10000
 #define METIS_MAX_LATENCY_GROUPS 128
@@ -54,6 +60,13 @@
 /* Frequency floor targets in kHz */
 #define METIS_FREQ_GOLD_FLOOR_KHZ  2420000U /* 2.42 GHz */
 #define METIS_FREQ_PRIME_FLOOR_KHZ 2840000U /* 2.84 GHz */
+
+/* Forward declarations of parameters and state */
+static int sserver_tgid;
+static int binder_from_pid;
+static pid_t metis_sf_tgid;
+static int miui_home_uid = 10286;
+static pid_t miui_home_tgid;
 
 /* Diagnostic event counters and active task tracking */
 static atomic_t metis_task_boost_events = ATOMIC_INIT(0);
@@ -64,6 +77,8 @@ static atomic_t metis_vsync_touch_events = ATOMIC_INIT(0);
 static atomic_t metis_sf_tokens = ATOMIC_INIT(0);
 static atomic_t metis_ui_tokens = ATOMIC_INIT(0);
 static atomic_t metis_active_boosted_tasks = ATOMIC_INIT(0);
+static atomic_t metis_async_binder_auth_success = ATOMIC_INIT(0);
+static atomic_t metis_async_binder_auth_denied = ATOMIC_INIT(0);
 
 static int metis_current_fps = 60;
 static DEFINE_SPINLOCK(metis_fps_lock);
@@ -122,7 +137,185 @@ static bool metis_is_authorized(void)
 	return false;
 }
 
-static bool metis_task_authorized(struct task_struct *task)
+static inline bool metis_is_app_uid(kuid_t k_uid)
+{
+	uid_t uid = from_kuid(&init_user_ns, k_uid);
+	uid_t app_id = uid % AID_USER_OFFSET;
+
+	return app_id >= AID_APP_START && app_id <= AID_APP_END;
+}
+
+static inline bool metis_uid_matches_home(kuid_t k_uid)
+{
+	uid_t uid = from_kuid(&init_user_ns, k_uid);
+	uid_t app_id = uid % AID_USER_OFFSET;
+
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return false;
+
+	if (miui_home_uid > 0 && app_id != (miui_home_uid % AID_USER_OFFSET))
+		return false;
+
+	return true;
+}
+
+static bool metis_task_cmdline_matches(struct task_struct *t, const char *expected)
+{
+	struct mm_struct *mm;
+	char buf[32];
+	unsigned long arg_start, arg_end;
+	unsigned int len;
+	int res;
+	bool matches = false;
+
+	if (!t)
+		return false;
+
+	mm = get_task_mm(t);
+	if (!mm)
+		return false;
+
+	if (!mm->arg_end) {
+		mmput(mm);
+		return false;
+	}
+
+	down_read(&mm->mmap_sem);
+	arg_start = mm->arg_start;
+	arg_end = mm->arg_end;
+	up_read(&mm->mmap_sem);
+
+	len = (arg_end > arg_start) ? (arg_end - arg_start) : 0;
+	if (len > sizeof(buf) - 1)
+		len = sizeof(buf) - 1;
+
+	if (len > 0) {
+		res = access_process_vm(t, arg_start, buf, len, FOLL_FORCE);
+		if (res > 0) {
+			buf[res] = '\0';
+			if (strncmp(buf, expected, strlen(expected)) == 0)
+				matches = true;
+		}
+	}
+
+	mmput(mm);
+	return matches;
+}
+
+static bool metis_is_task_miui_home(struct task_struct *t)
+{
+	struct task_struct *leader;
+	const struct cred *cred = NULL;
+	bool uid_matches = false;
+
+	if (!t)
+		return false;
+
+	leader = t->group_leader ? t->group_leader : t;
+
+	/*
+	 * Name check: either thread comm or thread group leader comm
+	 * must match "com.miui.home".
+	 */
+	if (strncmp(t->comm, "com.miui.home", TASK_COMM_LEN) != 0 &&
+	    strncmp(leader->comm, "com.miui.home", TASK_COMM_LEN) != 0)
+		return false;
+
+	/*
+	 * Validate UID identity handling UID transitions (euid, uid, suid, fsuid).
+	 */
+	if (t == current) {
+		cred = current_cred();
+		if (metis_uid_matches_home(cred->euid) ||
+		    metis_uid_matches_home(cred->uid) ||
+		    metis_uid_matches_home(cred->suid) ||
+		    metis_uid_matches_home(cred->fsuid))
+			uid_matches = true;
+	}
+	if (!uid_matches && metis_uid_matches_home(task_uid(leader)))
+		uid_matches = true;
+	if (!uid_matches && metis_uid_matches_home(task_uid(t)))
+		uid_matches = true;
+
+	if (!uid_matches)
+		return false;
+
+	/*
+	 * Prevent comm spoofing via unprivileged prctl(PR_SET_NAME)
+	 * by verifying the immutable process cmdline.
+	 */
+	if (!metis_task_cmdline_matches(leader, "com.miui.home"))
+		return false;
+
+	return true;
+}
+
+static bool metis_caller_is_miui_home(void)
+{
+	/* Direct process or thread group match */
+	if (metis_is_task_miui_home(current))
+		return true;
+
+	/* Evaluated across service/Binder boundary via binder_from_pid */
+	if (binder_from_pid > 0) {
+		struct task_struct *btask;
+		bool is_home = false;
+
+		rcu_read_lock();
+		btask = find_task_by_vpid(binder_from_pid);
+		if (btask)
+			get_task_struct(btask);
+		rcu_read_unlock();
+
+		if (btask) {
+			is_home = metis_is_task_miui_home(btask);
+			put_task_struct(btask);
+		}
+
+		if (is_home)
+			return true;
+	}
+
+	return false;
+}
+
+static bool metis_is_destination_service(struct task_struct *task)
+{
+	struct task_struct *leader;
+	kuid_t tuid;
+	pid_t tgid;
+
+	if (!task)
+		return false;
+
+	tuid = task_uid(task);
+	leader = task->group_leader ? task->group_leader : task;
+	tgid = task_tgid_vnr(task);
+
+	/* Check system_server: UID 1000 and comm "system_server" or sserver_tgid */
+	if (uid_eq(tuid, KUIDT_INIT(AID_SYSTEM)) ||
+	    uid_eq(task_uid(leader), KUIDT_INIT(AID_SYSTEM))) {
+		if (strncmp(leader->comm, "system_server", TASK_COMM_LEN) == 0 ||
+		    strncmp(task->comm, "system_server", TASK_COMM_LEN) == 0 ||
+		    (sserver_tgid > 0 && tgid == sserver_tgid))
+			return true;
+	}
+
+	/* Check SurfaceFlinger: comm "surfaceflinger" and UID 1000 or 1003 */
+	if (uid_eq(tuid, KUIDT_INIT(AID_SYSTEM)) ||
+	    uid_eq(tuid, KUIDT_INIT(AID_GRAPHICS)) ||
+	    uid_eq(task_uid(leader), KUIDT_INIT(AID_SYSTEM)) ||
+	    uid_eq(task_uid(leader), KUIDT_INIT(AID_GRAPHICS))) {
+		if (strncmp(leader->comm, "surfaceflinger", TASK_COMM_LEN) == 0 ||
+		    strncmp(task->comm, "surfaceflinger", TASK_COMM_LEN) == 0 ||
+		    (metis_sf_tgid > 0 && tgid == metis_sf_tgid))
+			return true;
+	}
+
+	return false;
+}
+
+static bool metis_task_authorized(struct task_struct *task, unsigned int cmd)
 {
 	kuid_t uid = current_euid();
 
@@ -130,14 +323,92 @@ static bool metis_task_authorized(struct task_struct *task)
 		return true;
 
 	/*
-	 * Allow unprivileged processes (e.g. com.miui.home, untrusted_app)
-	 * to boost threads within their own thread group or matching UID.
+	 * Whitelisted authorization path for Xiaomi system launcher (com.miui.home):
+	 * Narrowly scoped to METIS_CMD_REQ_ASYNC_BINDER_LINK (10) and
+	 * METIS_CMD_RELEASE_ASYNC_BINDER_LINK (11).
+	 *
+	 * Architectural Rationale:
+	 * com.miui.home must establish asynchronous Binder links targeting system_server
+	 * (UID 1000) or SurfaceFlinger (display-compositor coordination) to preserve
+	 * launcher gesture fluidity and maintain stable 144 Hz display refresh behavior.
+	 */
+	if (cmd == METIS_CMD_REQ_ASYNC_BINDER_LINK ||
+	    cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK) {
+		bool caller_home = metis_caller_is_miui_home();
+		bool dest_service = metis_is_destination_service(task);
+		bool dest_home = metis_is_task_miui_home(task);
+
+		/* Validate requesting package identity and destination service */
+		if (caller_home && (dest_service || dest_home)) {
+			atomic_inc(&metis_async_binder_auth_success);
+			pr_info_ratelimited("metis: authorized async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+					    current->group_leader ? current->group_leader->comm : current->comm,
+					    task_tgid_vnr(current),
+					    from_kuid(&init_user_ns, uid),
+					    task ? (task->group_leader ? task->group_leader->comm : task->comm) : "self",
+					    task ? task->pid : -1,
+					    task ? from_kuid(&init_user_ns, task_uid(task)) : from_kuid(&init_user_ns, uid),
+					    cmd);
+			return true;
+		}
+
+		/* Validate service evaluating link targeting com.miui.home across boundaries */
+		if (metis_is_destination_service(current) && dest_home) {
+			atomic_inc(&metis_async_binder_auth_success);
+			pr_info_ratelimited("metis: authorized service-to-launcher link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+					    current->group_leader ? current->group_leader->comm : current->comm,
+					    task_tgid_vnr(current),
+					    from_kuid(&init_user_ns, uid),
+					    task ? (task->group_leader ? task->group_leader->comm : task->comm) : "self",
+					    task ? task->pid : -1,
+					    task ? from_kuid(&init_user_ns, task_uid(task)) : 0,
+					    cmd);
+			return true;
+		}
+
+		atomic_inc(&metis_async_binder_auth_denied);
+		pr_warn_ratelimited("metis: denied async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+				    current->group_leader ? current->group_leader->comm : current->comm,
+				    task_tgid_vnr(current),
+				    from_kuid(&init_user_ns, uid),
+				    task ? (task->group_leader ? task->group_leader->comm : task->comm) : "unknown",
+				    task ? task->pid : -1,
+				    task ? from_kuid(&init_user_ns, task_uid(task)) : 0,
+				    cmd);
+		return false;
+	}
+
+	/*
+	 * Unrelated Metis commands:
+	 * Allow unprivileged processes to boost threads only within their own
+	 * thread group or matching UID.
 	 */
 	if (task && (same_thread_group(task, current) ||
 		     uid_eq(task_uid(task), uid)))
 		return true;
 
 	return false;
+}
+
+static int metis_prioritize_launcher_thread(struct task_struct *task)
+{
+	const struct cpumask *target_mask;
+
+	if (!task || (task->flags & PF_EXITING))
+		return -ESRCH;
+
+	/*
+	 * Prioritize launcher thread to Prime-core (CPU 7, Cortex-A77 @ up to 3.20 GHz).
+	 * If Prime core is not online, fallback to Cortex-A77 Gold cores (CPUs 4-6).
+	 */
+	if (cpu_online(7) && !cpumask_empty(&metis_prime_mask))
+		target_mask = &metis_prime_mask;
+	else if (!cpumask_empty(&metis_gold_mask))
+		target_mask = &metis_gold_mask;
+	else
+		target_mask = cpu_possible_mask;
+
+	return set_cpus_allowed_ptr(task, target_mask);
 }
 
 /*
@@ -166,7 +437,7 @@ static int metis_set_task_affinity(pid_t tid, const struct cpumask *mask)
 		rcu_read_unlock();
 	}
 
-	if (!metis_task_authorized(task)) {
+	if (!metis_task_authorized(task, 0)) {
 		put_task_struct(task);
 		return -EPERM;
 	}
@@ -181,7 +452,12 @@ static int metis_set_task_affinity(pid_t tid, const struct cpumask *mask)
 	return ret;
 }
 
-static int metis_task_boost(pid_t tid, int duration_ms);
+static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd);
+
+static inline int metis_task_boost(pid_t tid, int duration_ms)
+{
+	return metis_task_boost_cmd(tid, duration_ms, METIS_IOC_TASK_BOOST);
+}
 
 /*
  * String TID list parsing helper for sysfs interfaces
@@ -417,9 +693,36 @@ module_param_cb(version, &metis_param_version_ops, NULL, 0444);
 MODULE_PARM_DESC(version, "Metis driver version");
 
 /* System Server TGID and boost configuration */
-static int sserver_tgid = 0;
 module_param_named(sserver_tgid, sserver_tgid, int, 0664);
 MODULE_PARM_DESC(sserver_tgid, "System server TGID");
+
+module_param_named(metis_sf_tgid, metis_sf_tgid, int, 0664);
+MODULE_PARM_DESC(metis_sf_tgid, "SurfaceFlinger TGID");
+
+module_param_named(miui_home_uid, miui_home_uid, int, 0664);
+MODULE_PARM_DESC(miui_home_uid, "com.miui.home package UID");
+
+static int metis_param_auth_success_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_async_binder_auth_success));
+}
+static const struct kernel_param_ops metis_param_auth_success_ops = {
+	.get = metis_param_auth_success_get,
+};
+module_param_cb(async_binder_auth_success, &metis_param_auth_success_ops, NULL, 0444);
+MODULE_PARM_DESC(async_binder_auth_success, "Authorized com.miui.home async binder links");
+
+static int metis_param_auth_denied_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_async_binder_auth_denied));
+}
+static const struct kernel_param_ops metis_param_auth_denied_ops = {
+	.get = metis_param_auth_denied_get,
+};
+module_param_cb(async_binder_auth_denied, &metis_param_auth_denied_ops, NULL, 0444);
+MODULE_PARM_DESC(async_binder_auth_denied, "Denied async binder link requests");
 
 static int mi_boost_duration = 2000;
 module_param_named(mi_boost_duration, mi_boost_duration, int, 0664);
@@ -454,7 +757,6 @@ module_param_named(minor_window_app, minor_window_app, int, 0664);
 static int mi_fboost_enable = 1;
 module_param_named(mi_fboost_enable, mi_fboost_enable, int, 0664);
 
-static int binder_from_pid;
 module_param_named(binder_from_pid, binder_from_pid, int, 0664);
 
 static int buffer_tx_count;
@@ -561,12 +863,14 @@ module_param_string(reset_clus_affinity_uidlist, reset_clus_affinity_uidlist, si
 struct metis_task_boost_entry {
 	pid_t pid;
 	struct task_struct *task;
+	struct task_struct *caller_task;
 	struct hrtimer timer;
 	struct work_struct work;
 	struct list_head node;
 	struct kref kref;
 	ktime_t expiry;
 	bool active;
+	bool is_prime_boosted;
 };
 
 static LIST_HEAD(metis_task_boost_list);
@@ -776,6 +1080,8 @@ static void metis_task_boost_entry_free(struct kref *kref)
 
 	if (entry->task)
 		put_task_struct(entry->task);
+	if (entry->caller_task)
+		put_task_struct(entry->caller_task);
 	kfree(entry);
 }
 
@@ -787,6 +1093,8 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	struct metis_task_boost_entry *entry =
 		container_of(work, struct metis_task_boost_entry, work);
 	struct task_struct *task = NULL;
+	struct task_struct *caller_task = NULL;
+	bool is_prime_boosted = false;
 
 	mutex_lock(&metis_task_boost_mutex);
 	if (!entry->active) {
@@ -802,17 +1110,38 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 
 	/* Genuinely expired */
 	entry->active = false;
+	is_prime_boosted = entry->is_prime_boosted;
 	list_del_init(&entry->node);
 	atomic_dec(&metis_active_boosted_tasks);
 	task = entry->task;
 	if (task)
 		get_task_struct(task);
+	caller_task = entry->caller_task;
+	if (caller_task)
+		get_task_struct(caller_task);
 	mutex_unlock(&metis_task_boost_mutex);
 
 	if (task) {
-		if (!(task->flags & PF_EXITING))
+		if (!(task->flags & PF_EXITING)) {
 			metis_apply_task_uclamp(task, 0);
+			if (is_prime_boosted)
+				set_cpus_allowed_ptr(task, cpu_possible_mask);
+		}
 		put_task_struct(task);
+	}
+
+	if (caller_task) {
+		if (!(caller_task->flags & PF_EXITING)) {
+			metis_apply_task_uclamp(caller_task, 0);
+			if (is_prime_boosted)
+				set_cpus_allowed_ptr(caller_task, cpu_possible_mask);
+		}
+		put_task_struct(caller_task);
+	}
+
+	if (is_prime_boosted) {
+		if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 0)
+			metis_cluster_update_policy(METIS_CLUSTER_PRIME);
 	}
 
 	kref_put(&entry->kref, metis_task_boost_entry_free);
@@ -826,20 +1155,21 @@ static enum hrtimer_restart metis_task_boost_timer_fn(struct hrtimer *timer)
 	struct metis_task_boost_entry *entry =
 		container_of(timer, struct metis_task_boost_entry, timer);
 
-	if (READ_ONCE(entry->active) &&
-	    !ktime_before(ktime_get(), entry->expiry))
-		schedule_work(&entry->work);
+	kref_get(&entry->kref);
+	schedule_work(&entry->work);
 
 	return HRTIMER_NORESTART;
 }
 
 /*
- * Task boost handler: METIS_IOC_TASK_BOOST and METIS_CMD_SET_DYNAMIC_VIP
+ * Task boost handler: METIS_IOC_TASK_BOOST, METIS_CMD_SET_DYNAMIC_VIP,
+ * and METIS_CMD_REQ_ASYNC_BINDER_LINK
  */
-static int metis_task_boost(pid_t tid, int duration_ms)
+static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 {
 	struct metis_task_boost_entry *entry = NULL, *pos;
 	struct task_struct *task;
+	bool should_prime_boost = false;
 	int ret = 0;
 
 	if (tid < 0)
@@ -851,10 +1181,12 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 	if (duration_ms > MAX_BOOST_DURATION_MS)
 		duration_ms = MAX_BOOST_DURATION_MS;
 
-	if (tid == 0) {
+	if (tid == 0)
+		tid = current->pid;
+
+	if (tid == current->pid) {
 		task = current;
 		get_task_struct(task);
-		tid = task->pid;
 	} else {
 		rcu_read_lock();
 		task = find_task_by_vpid(tid);
@@ -866,7 +1198,7 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 		rcu_read_unlock();
 	}
 
-	if (!metis_task_authorized(task)) {
+	if (!metis_task_authorized(task, cmd)) {
 		put_task_struct(task);
 		return -EPERM;
 	}
@@ -878,13 +1210,20 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 
 	atomic_inc(&metis_task_boost_events);
 
+	if (cmd == METIS_CMD_REQ_ASYNC_BINDER_LINK) {
+		if (metis_is_task_miui_home(current) || metis_is_task_miui_home(task))
+			should_prime_boost = true;
+	}
+
 	if (duration_ms == 0) {
 		/* Cancel / unboost request */
 		struct metis_task_boost_entry *to_free = NULL;
 
 		mutex_lock(&metis_task_boost_mutex);
 		list_for_each_entry(pos, &metis_task_boost_list, node) {
-			if (pos->pid == tid) {
+			if (pos->pid == tid ||
+			    pos->task == task ||
+			    (pos->caller_task && pos->caller_task == current)) {
 				entry = pos;
 				break;
 			}
@@ -894,19 +1233,40 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 			entry->active = false;
 			list_del_init(&entry->node);
 			atomic_dec(&metis_active_boosted_tasks);
-			kref_get(&entry->kref);
 			to_free = entry;
 		}
 		mutex_unlock(&metis_task_boost_mutex);
 
 		if (to_free) {
 			hrtimer_cancel(&to_free->timer);
-			cancel_work_sync(&to_free->work);
+			if (cancel_work_sync(&to_free->work))
+				kref_put(&to_free->kref, metis_task_boost_entry_free);
 			metis_apply_task_uclamp(task, 0);
-			kref_put(&to_free->kref, metis_task_boost_entry_free);
+			if (to_free->is_prime_boosted) {
+				set_cpus_allowed_ptr(task, cpu_possible_mask);
+				if (to_free->caller_task && !(to_free->caller_task->flags & PF_EXITING)) {
+					metis_apply_task_uclamp(to_free->caller_task, 0);
+					set_cpus_allowed_ptr(to_free->caller_task, cpu_possible_mask);
+				} else if (task != current && !(current->flags & PF_EXITING) &&
+					 metis_is_task_miui_home(current)) {
+					metis_apply_task_uclamp(current, 0);
+					set_cpus_allowed_ptr(current, cpu_possible_mask);
+				}
+
+				if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 0)
+					metis_cluster_update_policy(METIS_CLUSTER_PRIME);
+			}
 			kref_put(&to_free->kref, metis_task_boost_entry_free);
 		} else {
 			metis_apply_task_uclamp(task, 0);
+			if (cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK) {
+				set_cpus_allowed_ptr(task, cpu_possible_mask);
+				if (task != current && !(current->flags & PF_EXITING) &&
+				    metis_is_task_miui_home(current)) {
+					metis_apply_task_uclamp(current, 0);
+					set_cpus_allowed_ptr(current, cpu_possible_mask);
+				}
+			}
 		}
 
 		put_task_struct(task);
@@ -918,6 +1278,17 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 	if (ret) {
 		put_task_struct(task);
 		return ret;
+	}
+
+	/* Prioritize launcher threads on Prime-core Cortex-A77 and apply uclamp */
+	if (should_prime_boost) {
+		if (metis_is_task_miui_home(current)) {
+			metis_prioritize_launcher_thread(current);
+			if (current != task)
+				metis_apply_task_uclamp(current, 1);
+		}
+		if (task && metis_is_task_miui_home(task) && task != current)
+			metis_prioritize_launcher_thread(task);
 	}
 
 	mutex_lock(&metis_task_boost_mutex);
@@ -932,6 +1303,18 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 		/* Task already tracked; re-arm timer with new duration */
 		entry->expiry = ktime_add_ms(ktime_get(), duration_ms);
 		entry->active = true;
+		if (should_prime_boost) {
+			if (!entry->is_prime_boosted) {
+				entry->is_prime_boosted = true;
+				if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 1)
+					metis_cluster_update_policy(METIS_CLUSTER_PRIME);
+			}
+			if (!entry->caller_task && current != task &&
+			    metis_is_task_miui_home(current)) {
+				get_task_struct(current);
+				entry->caller_task = current;
+			}
+		}
 		hrtimer_start(&entry->timer, ms_to_ktime(duration_ms),
 			      HRTIMER_MODE_REL);
 		mutex_unlock(&metis_task_boost_mutex);
@@ -943,6 +1326,15 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 	entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
 	if (!entry) {
 		metis_apply_task_uclamp(task, 0);
+		if (should_prime_boost) {
+			if (metis_is_task_miui_home(current)) {
+				set_cpus_allowed_ptr(current, cpu_possible_mask);
+				if (current != task)
+					metis_apply_task_uclamp(current, 0);
+			}
+			if (metis_is_task_miui_home(task) && task != current)
+				set_cpus_allowed_ptr(task, cpu_possible_mask);
+		}
 		mutex_unlock(&metis_task_boost_mutex);
 		put_task_struct(task);
 		return -ENOMEM;
@@ -950,7 +1342,18 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 
 	entry->pid = tid;
 	entry->task = task; /* ownership of task reference transferred */
+	if (should_prime_boost && current != task && metis_is_task_miui_home(current)) {
+		get_task_struct(current);
+		entry->caller_task = current;
+	} else {
+		entry->caller_task = NULL;
+	}
 	entry->active = true;
+	entry->is_prime_boosted = should_prime_boost;
+	if (should_prime_boost) {
+		if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 1)
+			metis_cluster_update_policy(METIS_CLUSTER_PRIME);
+	}
 	entry->expiry = ktime_add_ms(ktime_get(), duration_ms);
 	kref_init(&entry->kref);
 	INIT_LIST_HEAD(&entry->node);
@@ -1091,6 +1494,7 @@ migroup_unlock:
 static int metis_open(struct inode *inode, struct file *filp)
 {
 	struct metis_client_ctx *ctx;
+	struct task_struct *leader;
 	int i;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -1100,6 +1504,32 @@ static int metis_open(struct inode *inode, struct file *filp)
 	ctx->pid = current->pid;
 	ctx->uid = current_euid();
 	ctx->async_binder_tid = 0;
+
+	/*
+	 * Track system_server and SurfaceFlinger TGID when they open /dev/metis
+	 */
+	leader = current->group_leader ? current->group_leader : current;
+	if (uid_eq(ctx->uid, KUIDT_INIT(AID_SYSTEM)) ||
+	    uid_eq(task_uid(leader), KUIDT_INIT(AID_SYSTEM))) {
+		if (strncmp(leader->comm, "system_server", TASK_COMM_LEN) == 0 ||
+		    strncmp(current->comm, "system_server", TASK_COMM_LEN) == 0) {
+			sserver_tgid = task_tgid_vnr(current);
+		}
+	}
+	if (uid_eq(ctx->uid, KUIDT_INIT(AID_SYSTEM)) ||
+	    uid_eq(ctx->uid, KUIDT_INIT(AID_GRAPHICS)) ||
+	    uid_eq(task_uid(leader), KUIDT_INIT(AID_SYSTEM)) ||
+	    uid_eq(task_uid(leader), KUIDT_INIT(AID_GRAPHICS))) {
+		if (strncmp(leader->comm, "surfaceflinger", 14) == 0 ||
+		    strncmp(current->comm, "surfaceflinger", 14) == 0) {
+			metis_sf_tgid = task_tgid_vnr(current);
+		}
+	}
+	if (metis_is_task_miui_home(current)) {
+		miui_home_tgid = task_tgid_vnr(current);
+		if (miui_home_uid == 0)
+			miui_home_uid = from_kuid(&init_user_ns, task_uid(leader)) % AID_USER_OFFSET;
+	}
 
 	for (i = 0; i < METIS_CLUSTER_MAX; i++)
 		atomic_set(&ctx->cluster_boosts[i], 0);
@@ -1114,12 +1544,6 @@ static int metis_release(struct inode *inode, struct file *filp)
 	int i;
 
 	if (ctx) {
-		/* Clean up any async binder transaction boost */
-		if (ctx->async_binder_tid > 0) {
-			metis_task_boost(ctx->async_binder_tid, 0);
-			ctx->async_binder_tid = 0;
-		}
-
 		/* Clean up any cluster boosts left unreleased by this client */
 		for (i = 0; i < METIS_CLUSTER_MAX; i++) {
 			int count = atomic_read(&ctx->cluster_boosts[i]);
@@ -1176,7 +1600,7 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 			return -EINVAL;
 		if (copy_from_user(&vip, argp, sizeof(vip)))
 			return -EFAULT;
-		return metis_task_boost(vip.tid, vip.duration_ms);
+		return metis_task_boost_cmd(vip.tid, vip.duration_ms, cmd);
 	}
 
 	case METIS_CMD_RELEASE_DYNAMIC_VIP: {
@@ -1186,7 +1610,7 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 			return -EINVAL;
 		if (copy_from_user(&vip, argp, sizeof(vip)))
 			return -EFAULT;
-		return metis_task_boost(vip.tid, 0);
+		return metis_task_boost_cmd(vip.tid, 0, cmd);
 	}
 
 	case METIS_CMD_REQ_ASYNC_BINDER_LINK: {
@@ -1197,10 +1621,12 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 			return -EINVAL;
 		if (copy_from_user(&vip, argp, sizeof(vip)))
 			return -EFAULT;
-		ret = metis_task_boost(vip.tid, vip.duration_ms);
+		ret = metis_task_boost_cmd(vip.tid, vip.duration_ms, cmd);
 		if (!ret) {
+			pid_t boosted_tid = (vip.tid == 0) ? current->pid : vip.tid;
+
 			mutex_lock(&metis_async_binder_mutex);
-			metis_async_binder_tid = (vip.tid == 0) ? current->pid : vip.tid;
+			metis_async_binder_tid = boosted_tid;
 			mutex_unlock(&metis_async_binder_mutex);
 		}
 		return ret;
@@ -1209,14 +1635,23 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 	case METIS_CMD_RELEASE_ASYNC_BINDER_LINK: {
 		pid_t ab_tid = 0;
 
+		if (argp) {
+			struct metis_dynamic_vip_args vip;
+
+			if (!copy_from_user(&vip, argp, sizeof(vip)))
+				ab_tid = vip.tid;
+		}
+
 		mutex_lock(&metis_async_binder_mutex);
-		ab_tid = metis_async_binder_tid;
+		if (ab_tid <= 0)
+			ab_tid = metis_async_binder_tid;
 		metis_async_binder_tid = 0;
 		mutex_unlock(&metis_async_binder_mutex);
 
-		if (ab_tid > 0)
-			return metis_task_boost(ab_tid, 0);
-		return 0;
+		if (ab_tid <= 0)
+			ab_tid = current->pid;
+
+		return metis_task_boost_cmd(ab_tid, 0, cmd);
 	}
 
 	/*
@@ -1229,7 +1664,7 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 			return -EINVAL;
 		if (copy_from_user(&tb, argp, sizeof(tb)))
 			return -EFAULT;
-		return metis_task_boost(tb.tid, tb.boost_duration);
+		return metis_task_boost_cmd(tb.tid, tb.boost_duration, cmd);
 	}
 
 	case METIS_IOC_CLUSTER_BOOST_START: {
@@ -1671,6 +2106,62 @@ static ssize_t boost_task_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(boost_task);
 
+static ssize_t metis_sf_tgid_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", metis_sf_tgid);
+}
+
+static ssize_t metis_sf_tgid_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	metis_sf_tgid = val;
+	return count;
+}
+static DEVICE_ATTR_RW(metis_sf_tgid);
+
+static ssize_t async_binder_auth_success_show(
+	struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_async_binder_auth_success));
+}
+static DEVICE_ATTR_RO(async_binder_auth_success);
+
+static ssize_t async_binder_auth_denied_show(
+	struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_async_binder_auth_denied));
+}
+static DEVICE_ATTR_RO(async_binder_auth_denied);
+
+static ssize_t miui_home_uid_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", miui_home_uid);
+}
+
+static ssize_t miui_home_uid_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	miui_home_uid = val;
+	return count;
+}
+static DEVICE_ATTR_RW(miui_home_uid);
+
 /*
  * Dynamic sysfs compatibility kobjects for gaea and migt
  */
@@ -1758,6 +2249,10 @@ static struct attribute *metis_attrs[] = {
 	&dev_attr_vip_link_enable.attr,
 	&dev_attr_vip_link_async_binder.attr,
 	&dev_attr_sserver_tgid.attr,
+	&dev_attr_metis_sf_tgid.attr,
+	&dev_attr_miui_home_uid.attr,
+	&dev_attr_async_binder_auth_success.attr,
+	&dev_attr_async_binder_auth_denied.attr,
 	&dev_attr_mi_boost_duration.attr,
 	&dev_attr_boost_task.attr,
 	NULL,
@@ -2041,8 +2536,18 @@ static void __exit metis_exit(void)
 		cancel_work_sync(&t_entry->work);
 
 		if (t_entry->task) {
-			if (!(t_entry->task->flags & PF_EXITING))
+			if (!(t_entry->task->flags & PF_EXITING)) {
 				metis_apply_task_uclamp(t_entry->task, 0);
+				if (t_entry->is_prime_boosted)
+					set_cpus_allowed_ptr(t_entry->task, cpu_possible_mask);
+			}
+		}
+		if (t_entry->caller_task) {
+			if (!(t_entry->caller_task->flags & PF_EXITING)) {
+				metis_apply_task_uclamp(t_entry->caller_task, 0);
+				if (t_entry->is_prime_boosted)
+					set_cpus_allowed_ptr(t_entry->caller_task, cpu_possible_mask);
+			}
 		}
 		kref_put(&t_entry->kref, metis_task_boost_entry_free);
 	}

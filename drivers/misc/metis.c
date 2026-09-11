@@ -22,6 +22,7 @@
 #include <linux/sched.h>
 #include <linux/sched/task.h>
 #include <uapi/linux/sched/types.h>
+#include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/cpufreq.h>
 #include <linux/energy_model.h>
@@ -226,11 +227,11 @@ static void metis_cluster_update_policy(int cluster_id)
 	if (!mask)
 		return;
 
-	get_online_cpus();
+	cpus_read_lock();
 	cpu = cpumask_first_and(mask, cpu_online_mask);
 	if (cpu < nr_cpu_ids)
 		cpufreq_update_policy(cpu);
-	put_online_cpus();
+	cpus_read_unlock();
 }
 
 /*

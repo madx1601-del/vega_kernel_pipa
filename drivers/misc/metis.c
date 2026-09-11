@@ -55,6 +55,132 @@
 #define METIS_FREQ_GOLD_FLOOR_KHZ  2420000U /* 2.42 GHz */
 #define METIS_FREQ_PRIME_FLOOR_KHZ 2840000U /* 2.84 GHz */
 
+/* Diagnostic event counters and active task tracking */
+static atomic_t metis_task_boost_events = ATOMIC_INIT(0);
+static atomic_t metis_cluster_boost_events = ATOMIC_INIT(0);
+static atomic_t metis_frame_boost_events = ATOMIC_INIT(0);
+static atomic_t metis_migroup_events = ATOMIC_INIT(0);
+static atomic_t metis_vsync_touch_events = ATOMIC_INIT(0);
+static atomic_t metis_sf_tokens = ATOMIC_INIT(0);
+static atomic_t metis_ui_tokens = ATOMIC_INIT(0);
+static atomic_t metis_active_boosted_tasks = ATOMIC_INIT(0);
+
+static int metis_current_fps = 60;
+static DEFINE_SPINLOCK(metis_fps_lock);
+
+/* Dedicated topology CPU masks for SM8250 (pipa) */
+static cpumask_t metis_silver_mask;
+static cpumask_t metis_gold_mask;
+static cpumask_t metis_prime_mask;
+static bool metis_silver_mask_initialised;
+
+/*
+ * Cluster boost configuration and state tracking
+ */
+struct metis_cluster_state {
+	atomic_t refcount;
+	unsigned int boost_floor_khz;
+	const struct cpumask *mask;
+	const char *name;
+};
+
+static struct metis_cluster_state metis_clusters[METIS_CLUSTER_MAX] = {
+	[METIS_CLUSTER_SILVER] = {
+		.refcount = ATOMIC_INIT(0),
+		.boost_floor_khz = 0, /* baseline behavior */
+		.mask = &metis_silver_mask,
+		.name = "silver",
+	},
+	[METIS_CLUSTER_GOLD] = {
+		.refcount = ATOMIC_INIT(0),
+		.boost_floor_khz = METIS_FREQ_GOLD_FLOOR_KHZ,
+		.mask = &metis_gold_mask,
+		.name = "gold",
+	},
+	[METIS_CLUSTER_PRIME] = {
+		.refcount = ATOMIC_INIT(0),
+		.boost_floor_khz = METIS_FREQ_PRIME_FLOOR_KHZ,
+		.mask = &metis_prime_mask,
+		.name = "prime",
+	},
+};
+
+static bool metis_link_registered;
+
+/*
+ * Permission verification
+ */
+static bool metis_is_authorized(void)
+{
+	kuid_t uid = current_euid();
+
+	if (uid_eq(uid, GLOBAL_ROOT_UID) ||
+	    uid_eq(uid, KUIDT_INIT(AID_SYSTEM)) ||
+	    capable(CAP_SYS_NICE))
+		return true;
+
+	return false;
+}
+
+static bool metis_task_authorized(struct task_struct *task)
+{
+	kuid_t uid = current_euid();
+
+	if (metis_is_authorized())
+		return true;
+
+	/*
+	 * Allow unprivileged processes (e.g. com.miui.home, untrusted_app)
+	 * to boost threads within their own thread group or matching UID.
+	 */
+	if (task && (same_thread_group(task, current) ||
+		     uid_eq(task_uid(task), uid)))
+		return true;
+
+	return false;
+}
+
+/*
+ * Set task CPU affinity using kernel-native set_cpus_allowed_ptr().
+ * Resolves task_struct by TID with proper RCU locking and reference counting.
+ */
+static int metis_set_task_affinity(pid_t tid, const struct cpumask *mask)
+{
+	struct task_struct *task;
+	int ret;
+
+	if (tid < 0 || !mask)
+		return -EINVAL;
+
+	if (tid == 0) {
+		task = current;
+		get_task_struct(task);
+	} else {
+		rcu_read_lock();
+		task = find_task_by_vpid(tid);
+		if (!task) {
+			rcu_read_unlock();
+			return -ESRCH;
+		}
+		get_task_struct(task);
+		rcu_read_unlock();
+	}
+
+	if (!metis_task_authorized(task)) {
+		put_task_struct(task);
+		return -EPERM;
+	}
+
+	if (task->flags & PF_EXITING) {
+		put_task_struct(task);
+		return -ESRCH;
+	}
+
+	ret = set_cpus_allowed_ptr(task, mask);
+	put_task_struct(task);
+	return ret;
+}
+
 static int metis_task_boost(pid_t tid, int duration_ms);
 
 /*
@@ -105,7 +231,7 @@ static int metis_parse_and_boost_tids(const char *buf, size_t count,
 }
 
 /*
- * Module parameters exposing /sys/module/metis/parameters/*
+ * Module parameters exposing /sys/module/metis/parameters/
  * All nodes are registered with mode 0664 (rw-rw-r--)
  */
 static int is_break_enable = 1;
@@ -198,6 +324,10 @@ static int metis_param_add_lit_core_set(const char *val, const struct kernel_par
 {
 	char *str, *p, *token;
 	int tid;
+	int ret = 0;
+
+	if (!metis_silver_mask_initialised)
+		return -EAGAIN;
 
 	if (!val)
 		return -EINVAL;
@@ -208,17 +338,24 @@ static int metis_param_add_lit_core_set(const char *val, const struct kernel_par
 	while ((token = strsep(&p, ":, \t\n")) != NULL) {
 		if (!*token)
 			continue;
-		if (kstrtoint(token, 10, &tid) == 0 && tid > 0)
-			sched_setaffinity(tid, &metis_silver_mask);
+		if (kstrtoint(token, 10, &tid) == 0 && tid > 0) {
+			int err = metis_set_task_affinity(tid, &metis_silver_mask);
+			if (err && !ret)
+				ret = err;
+		}
 	}
 	kfree(str);
-	return 0;
+	return ret;
 }
 
 static int metis_param_del_lit_core_set(const char *val, const struct kernel_param *kp)
 {
 	char *str, *p, *token;
 	int tid;
+	int ret = 0;
+
+	if (!metis_silver_mask_initialised)
+		return -EAGAIN;
 
 	if (!val)
 		return -EINVAL;
@@ -229,11 +366,14 @@ static int metis_param_del_lit_core_set(const char *val, const struct kernel_par
 	while ((token = strsep(&p, ":, \t\n")) != NULL) {
 		if (!*token)
 			continue;
-		if (kstrtoint(token, 10, &tid) == 0 && tid > 0)
-			sched_setaffinity(tid, cpu_possible_mask);
+		if (kstrtoint(token, 10, &tid) == 0 && tid > 0) {
+			int err = metis_set_task_affinity(tid, cpu_possible_mask);
+			if (err && !ret)
+				ret = err;
+		}
 	}
 	kfree(str);
-	return 0;
+	return ret;
 }
 
 static int metis_param_lit_core_get(char *buffer, const struct kernel_param *kp)
@@ -414,54 +554,6 @@ static char reset_clus_affinity_uidlist[64];
 module_param_string(reset_clus_affinity_uidlist, reset_clus_affinity_uidlist, sizeof(reset_clus_affinity_uidlist), 0664);
 
 
-/* Diagnostic event counters */
-static atomic_t metis_task_boost_events = ATOMIC_INIT(0);
-static atomic_t metis_cluster_boost_events = ATOMIC_INIT(0);
-static atomic_t metis_frame_boost_events = ATOMIC_INIT(0);
-static atomic_t metis_migroup_events = ATOMIC_INIT(0);
-static atomic_t metis_vsync_touch_events = ATOMIC_INIT(0);
-static atomic_t metis_sf_tokens = ATOMIC_INIT(0);
-static atomic_t metis_ui_tokens = ATOMIC_INIT(0);
-static atomic_t metis_active_boosted_tasks = ATOMIC_INIT(0);
-
-static int metis_current_fps = 60;
-static DEFINE_SPINLOCK(metis_fps_lock);
-
-/* Dedicated topology CPU masks for SM8250 (pipa) */
-static struct cpumask metis_silver_mask;
-static struct cpumask metis_gold_mask;
-static struct cpumask metis_prime_mask;
-
-/*
- * Cluster boost configuration and state tracking
- */
-struct metis_cluster_state {
-	atomic_t refcount;
-	unsigned int boost_floor_khz;
-	const struct cpumask *mask;
-	const char *name;
-};
-
-static struct metis_cluster_state metis_clusters[METIS_CLUSTER_MAX] = {
-	[METIS_CLUSTER_SILVER] = {
-		.refcount = ATOMIC_INIT(0),
-		.boost_floor_khz = 0, /* baseline behavior */
-		.mask = NULL,         /* initialized at probe */
-		.name = "silver",
-	},
-	[METIS_CLUSTER_GOLD] = {
-		.refcount = ATOMIC_INIT(0),
-		.boost_floor_khz = METIS_FREQ_GOLD_FLOOR_KHZ,
-		.mask = NULL,         /* initialized at probe */
-		.name = "gold",
-	},
-	[METIS_CLUSTER_PRIME] = {
-		.refcount = ATOMIC_INIT(0),
-		.boost_floor_khz = METIS_FREQ_PRIME_FLOOR_KHZ,
-		.mask = NULL,         /* initialized at probe */
-		.name = "prime",
-	},
-};
 
 /*
  * Task boost tracking structure
@@ -511,38 +603,6 @@ struct metis_client_ctx {
 static pid_t metis_async_binder_tid;
 static DEFINE_MUTEX(metis_async_binder_mutex);
 
-/*
- * Permission verification
- */
-static bool metis_is_authorized(void)
-{
-	kuid_t uid = current_euid();
-
-	if (uid_eq(uid, GLOBAL_ROOT_UID) ||
-	    uid_eq(uid, KUIDT_INIT(AID_SYSTEM)) ||
-	    capable(CAP_SYS_NICE))
-		return true;
-
-	return false;
-}
-
-static bool metis_task_authorized(struct task_struct *task)
-{
-	kuid_t uid = current_euid();
-
-	if (metis_is_authorized())
-		return true;
-
-	/*
-	 * Allow unprivileged processes (e.g. com.miui.home, untrusted_app)
-	 * to boost threads within their own thread group or matching UID.
-	 */
-	if (task && (same_thread_group(task, current) ||
-		     uid_eq(task_uid(task), uid)))
-		return true;
-
-	return false;
-}
 
 /*
  * CPUFREQ Integration: Policy Notifier Callback
@@ -625,31 +685,13 @@ static int metis_cluster_boost_start(
 
 	/* If TID specified, validate task exists and bind affinity */
 	if (args->tid > 0) {
-		struct task_struct *task;
 		const struct cpumask *mask = metis_clusters[cluster_id].mask;
 
-		rcu_read_lock();
-		task = find_task_by_vpid(args->tid);
-		if (!task) {
-			rcu_read_unlock();
-			return -ESRCH;
-		}
-		get_task_struct(task);
-		rcu_read_unlock();
-
-		if (task->flags & PF_EXITING) {
-			put_task_struct(task);
-			return -ESRCH;
-		}
-
 		if (mask) {
-			ret = sched_setaffinity(args->tid, mask);
-			if (ret) {
-				put_task_struct(task);
+			ret = metis_set_task_affinity(args->tid, mask);
+			if (ret)
 				return ret;
-			}
 		}
-		put_task_struct(task);
 	}
 
 	atomic_inc(&metis_cluster_boost_events);
@@ -697,21 +739,8 @@ static int metis_cluster_boost_end(
 	}
 
 	/* If TID specified, restore affinity to all CPUs */
-	if (args->tid > 0) {
-		struct task_struct *task;
-
-		rcu_read_lock();
-		task = find_task_by_vpid(args->tid);
-		if (task)
-			get_task_struct(task);
-		rcu_read_unlock();
-
-		if (task) {
-			if (!(task->flags & PF_EXITING))
-				sched_setaffinity(args->tid, cpu_possible_mask);
-			put_task_struct(task);
-		}
-	}
+	if (args->tid > 0)
+		metis_set_task_affinity(args->tid, cpu_possible_mask);
 
 	return 0;
 }
@@ -1523,8 +1552,9 @@ static ssize_t add_mi_viptask_sched_lit_core_store(struct device *dev,
 						   struct device_attribute *attr,
 						   const char *buf, size_t count)
 {
-	metis_param_add_lit_core_set(buf, NULL);
-	return count;
+	int ret = metis_param_add_lit_core_set(buf, NULL);
+
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(add_mi_viptask_sched_lit_core);
 
@@ -1538,8 +1568,9 @@ static ssize_t del_mi_viptask_sched_lit_core_store(struct device *dev,
 						   struct device_attribute *attr,
 						   const char *buf, size_t count)
 {
-	metis_param_del_lit_core_set(buf, NULL);
-	return count;
+	int ret = metis_param_del_lit_core_set(buf, NULL);
+
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(del_mi_viptask_sched_lit_core);
 
@@ -1866,40 +1897,42 @@ static int __init metis_init(void)
 
 	/* Explicitly initialize SM8250 cluster topology masks */
 	cpumask_clear(&metis_silver_mask);
-	for (i = 0; i <= 3; i++)
-		cpumask_set_cpu(i, &metis_silver_mask);
+	if (cpu_lp_mask && cpu_lp_mask != cpu_possible_mask &&
+	    !cpumask_empty(cpu_lp_mask)) {
+		cpumask_copy(&metis_silver_mask, cpu_lp_mask);
+	} else {
+		for (i = 0; i <= 3; i++)
+			cpumask_set_cpu(i, &metis_silver_mask);
+	}
+	metis_silver_mask_initialised = true;
 
 	cpumask_clear(&metis_gold_mask);
-	for (i = 4; i <= 6; i++)
-		cpumask_set_cpu(i, &metis_gold_mask);
+	if (cpu_perf_mask && cpu_perf_mask != cpu_possible_mask &&
+	    !cpumask_empty(cpu_perf_mask)) {
+		cpumask_copy(&metis_gold_mask, cpu_perf_mask);
+	} else {
+		for (i = 4; i <= 6; i++)
+			cpumask_set_cpu(i, &metis_gold_mask);
+	}
 
 	cpumask_clear(&metis_prime_mask);
-	cpumask_set_cpu(7, &metis_prime_mask);
-
-	/* Check if kernel exports specialized masks (not cpu_possible_mask) */
-	if (cpu_lp_mask && cpu_lp_mask != cpu_possible_mask &&
-	    !cpumask_empty(cpu_lp_mask))
-		metis_clusters[METIS_CLUSTER_SILVER].mask = cpu_lp_mask;
-	else
-		metis_clusters[METIS_CLUSTER_SILVER].mask = &metis_silver_mask;
-
-	if (cpu_perf_mask && cpu_perf_mask != cpu_possible_mask &&
-	    !cpumask_empty(cpu_perf_mask))
-		metis_clusters[METIS_CLUSTER_GOLD].mask = cpu_perf_mask;
-	else
-		metis_clusters[METIS_CLUSTER_GOLD].mask = &metis_gold_mask;
-
 	if (cpu_prime_mask && cpu_prime_mask != cpu_possible_mask &&
-	    !cpumask_empty(cpu_prime_mask))
-		metis_clusters[METIS_CLUSTER_PRIME].mask = cpu_prime_mask;
-	else
-		metis_clusters[METIS_CLUSTER_PRIME].mask = &metis_prime_mask;
+	    !cpumask_empty(cpu_prime_mask)) {
+		cpumask_copy(&metis_prime_mask, cpu_prime_mask);
+	} else {
+		cpumask_set_cpu(7, &metis_prime_mask);
+	}
+
+	metis_clusters[METIS_CLUSTER_SILVER].mask = &metis_silver_mask;
+	metis_clusters[METIS_CLUSTER_GOLD].mask = &metis_gold_mask;
+	metis_clusters[METIS_CLUSTER_PRIME].mask = &metis_prime_mask;
 
 	/* Register cpufreq policy notifier */
 	ret = cpufreq_register_notifier(&metis_cpufreq_nb,
 					CPUFREQ_POLICY_NOTIFIER);
 	if (ret) {
 		pr_err("metis: failed to register cpufreq notifier: %d\n", ret);
+		metis_silver_mask_initialised = false;
 		return ret;
 	}
 
@@ -1909,12 +1942,15 @@ static int __init metis_init(void)
 		pr_err("metis: failed to register misc device: %d\n", ret);
 		cpufreq_unregister_notifier(&metis_cpufreq_nb,
 					    CPUFREQ_POLICY_NOTIFIER);
+		metis_silver_mask_initialised = false;
 		return ret;
 	}
 
 	ret = misc_register(&metis_link_misc_dev);
 	if (ret)
 		pr_warn("metis: failed to register misc device metis_link: %d\n", ret);
+	else
+		metis_link_registered = true;
 
 	/* Register dynamic sysfs compatibility groups for gaea and migt */
 	if (module_kset) {
@@ -1923,8 +1959,11 @@ static int __init metis_init(void)
 			gaea_params_kobj = kobject_create_and_add("parameters", gaea_kobj);
 			if (gaea_params_kobj) {
 				ret = sysfs_create_group(gaea_params_kobj, &gaea_attr_group);
-				if (ret)
+				if (ret) {
 					pr_warn("metis: failed to create gaea sysfs group: %d\n", ret);
+					kobject_put(gaea_params_kobj);
+					gaea_params_kobj = NULL;
+				}
 			}
 		}
 
@@ -1933,8 +1972,11 @@ static int __init metis_init(void)
 			migt_params_kobj = kobject_create_and_add("parameters", migt_kobj);
 			if (migt_params_kobj) {
 				ret = sysfs_create_group(migt_params_kobj, &migt_attr_group);
-				if (ret)
+				if (ret) {
 					pr_warn("metis: failed to create migt sysfs group: %d\n", ret);
+					kobject_put(migt_params_kobj);
+					migt_params_kobj = NULL;
+				}
 			}
 		}
 	}
@@ -1971,9 +2013,13 @@ static void __exit metis_exit(void)
 		gaea_kobj = NULL;
 	}
 
-	misc_deregister(&metis_link_misc_dev);
+	if (metis_link_registered) {
+		misc_deregister(&metis_link_misc_dev);
+		metis_link_registered = false;
+	}
 	misc_deregister(&metis_misc_dev);
 	cpufreq_unregister_notifier(&metis_cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
+	metis_silver_mask_initialised = false;
 
 	/*
 	 * Move task boost entries to private dispose list under mutex,

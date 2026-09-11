@@ -14,17 +14,29 @@
 #define METIS_IOC_MAGIC 'U' /* 0x55 */
 
 /*
- * Direct Integer Commands (passed as raw command integer to
+ * Direct Integer Commands for /dev/metis (passed as raw command integer to
  * ioctl(fd, cmd, ...))
  * Referenced by Android userspace TurboSchedManager / RenderInspector
  */
 #define METIS_CMD_GET_UI_TOKEN              0
+#define METIS_CMD_UI_TOKEN_ALT              1
 #define METIS_CMD_RELEASE_UI_TOKEN          3
+#define METIS_CMD_RENDER_BOOST_4            4
 #define METIS_CMD_FRAME_BOOST_TOKEN         6
 #define METIS_CMD_SET_DYNAMIC_VIP           8
 #define METIS_CMD_RELEASE_DYNAMIC_VIP       9
 #define METIS_CMD_REQ_ASYNC_BINDER_LINK     10
 #define METIS_CMD_RELEASE_ASYNC_BINDER_LINK 11
+#define METIS_CMD_RENDER_BOOST_19           19
+#define METIS_CMD_NOTIFY_ON_SCROLL          20
+#define METIS_CMD_NOTIFY_STOP_SCROLL        21
+
+/*
+ * Direct Integer Commands for secondary device /dev/metis_link
+ * Used by TurboSchedMonitorImpl link boost client
+ */
+#define METIS_LINK_IOCTL_SET_BOOST          3
+#define METIS_LINK_IOCTL_CLEAN_BOOST        4
 
 /*
  * Confirmed Decoded Ioctl Command Numbers (_IOC macro encoding)

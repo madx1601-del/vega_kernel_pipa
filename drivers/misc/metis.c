@@ -55,15 +55,364 @@
 #define METIS_FREQ_GOLD_FLOOR_KHZ  2420000U /* 2.42 GHz */
 #define METIS_FREQ_PRIME_FLOOR_KHZ 2840000U /* 2.84 GHz */
 
+static int metis_task_boost(pid_t tid, int duration_ms);
+
 /*
- * Module parameter: is_break_enable
- * Exposes /sys/module/metis/parameters/is_break_enable
- * Note: SELinux context u:object_r:sysfs_migt:s0 is applied by Android
- * userspace file_contexts policy outside of the driver.
+ * String TID list parsing helper for sysfs interfaces
+ * Handles formats: "tid1[:tid2:...][-duration]"
+ */
+static int metis_parse_and_boost_tids(const char *buf, size_t count,
+				      int default_duration_ms, bool is_unboost)
+{
+	char *str, *p, *token, *hyphen;
+	int duration_ms = default_duration_ms;
+	int tid;
+
+	if (!buf || count == 0)
+		return -EINVAL;
+
+	str = kstrndup(buf, count, GFP_KERNEL);
+	if (!str)
+		return -ENOMEM;
+
+	p = strstrip(str);
+
+	/* Check for optional trailing duration "-<ms>" */
+	hyphen = strrchr(p, '-');
+	if (hyphen && hyphen != p) {
+		int dur;
+
+		if (kstrtoint(hyphen + 1, 10, &dur) == 0 && dur >= 0) {
+			duration_ms = dur;
+			*hyphen = '\0';
+		}
+	}
+
+	while ((token = strsep(&p, ":, \t\n")) != NULL) {
+		if (!*token)
+			continue;
+		if (kstrtoint(token, 10, &tid))
+			continue;
+
+		if (is_unboost)
+			metis_task_boost(tid, 0);
+		else
+			metis_task_boost(tid, duration_ms);
+	}
+
+	kfree(str);
+	return 0;
+}
+
+/*
+ * Module parameters exposing /sys/module/metis/parameters/*
+ * All nodes are registered with mode 0664 (rw-rw-r--)
  */
 static int is_break_enable = 1;
 module_param_named(is_break_enable, is_break_enable, int, 0664);
 MODULE_PARM_DESC(is_break_enable, "Control break enable state for metis");
+
+/* mi_viptask parameter */
+static int metis_param_viptask_set(const char *val, const struct kernel_param *kp)
+{
+	return metis_parse_and_boost_tids(val, strlen(val), 2000, false);
+}
+
+static int metis_param_viptask_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static const struct kernel_param_ops metis_param_viptask_ops = {
+	.set = metis_param_viptask_set,
+	.get = metis_param_viptask_get,
+};
+module_param_cb(mi_viptask, &metis_param_viptask_ops, NULL, 0664);
+MODULE_PARM_DESC(mi_viptask, "Manage VIP tasks via tid[:tid...][-duration]");
+
+/* Priority scheduling policy parameters */
+static int metis_param_add_sched_priority_set(const char *val, const struct kernel_param *kp)
+{
+	return metis_parse_and_boost_tids(val, strlen(val), 2000, false);
+}
+
+static int metis_param_del_sched_priority_set(const char *val, const struct kernel_param *kp)
+{
+	return metis_parse_and_boost_tids(val, strlen(val), 0, true);
+}
+
+static int metis_param_sched_priority_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static const struct kernel_param_ops metis_param_add_priority_ops = {
+	.set = metis_param_add_sched_priority_set,
+	.get = metis_param_sched_priority_get,
+};
+module_param_cb(add_mi_viptask_sched_priority, &metis_param_add_priority_ops, NULL, 0664);
+MODULE_PARM_DESC(add_mi_viptask_sched_priority, "Add VIP tasks for priority scheduling");
+
+static const struct kernel_param_ops metis_param_del_priority_ops = {
+	.set = metis_param_del_sched_priority_set,
+	.get = metis_param_sched_priority_get,
+};
+module_param_cb(del_mi_viptask_sched_priority, &metis_param_del_priority_ops, NULL, 0664);
+MODULE_PARM_DESC(del_mi_viptask_sched_priority, "Delete VIP tasks from priority scheduling");
+
+/* Enqueue boost frequency policy parameters */
+static int metis_param_add_enqueue_boost_set(const char *val, const struct kernel_param *kp)
+{
+	return metis_parse_and_boost_tids(val, strlen(val), 2000, false);
+}
+
+static int metis_param_del_enqueue_boost_set(const char *val, const struct kernel_param *kp)
+{
+	return metis_parse_and_boost_tids(val, strlen(val), 0, true);
+}
+
+static int metis_param_enqueue_boost_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static const struct kernel_param_ops metis_param_add_enqueue_ops = {
+	.set = metis_param_add_enqueue_boost_set,
+	.get = metis_param_enqueue_boost_get,
+};
+module_param_cb(add_mi_viptask_enqueue_boost, &metis_param_add_enqueue_ops, NULL, 0664);
+MODULE_PARM_DESC(add_mi_viptask_enqueue_boost, "Add VIP tasks for enqueue frequency boost");
+
+static const struct kernel_param_ops metis_param_del_enqueue_ops = {
+	.set = metis_param_del_enqueue_boost_set,
+	.get = metis_param_enqueue_boost_get,
+};
+module_param_cb(del_mi_viptask_enqueue_boost, &metis_param_del_enqueue_ops, NULL, 0664);
+MODULE_PARM_DESC(del_mi_viptask_enqueue_boost, "Delete VIP tasks from enqueue frequency boost");
+
+/* Little core policy parameters */
+static int metis_param_add_lit_core_set(const char *val, const struct kernel_param *kp)
+{
+	char *str, *p, *token;
+	int tid;
+
+	if (!val)
+		return -EINVAL;
+	str = kstrndup(val, strlen(val), GFP_KERNEL);
+	if (!str)
+		return -ENOMEM;
+	p = strstrip(str);
+	while ((token = strsep(&p, ":, \t\n")) != NULL) {
+		if (!*token)
+			continue;
+		if (kstrtoint(token, 10, &tid) == 0 && tid > 0)
+			sched_setaffinity(tid, &metis_silver_mask);
+	}
+	kfree(str);
+	return 0;
+}
+
+static int metis_param_del_lit_core_set(const char *val, const struct kernel_param *kp)
+{
+	char *str, *p, *token;
+	int tid;
+
+	if (!val)
+		return -EINVAL;
+	str = kstrndup(val, strlen(val), GFP_KERNEL);
+	if (!str)
+		return -ENOMEM;
+	p = strstrip(str);
+	while ((token = strsep(&p, ":, \t\n")) != NULL) {
+		if (!*token)
+			continue;
+		if (kstrtoint(token, 10, &tid) == 0 && tid > 0)
+			sched_setaffinity(tid, cpu_possible_mask);
+	}
+	kfree(str);
+	return 0;
+}
+
+static int metis_param_lit_core_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "0\n");
+}
+
+static const struct kernel_param_ops metis_param_add_lit_core_ops = {
+	.set = metis_param_add_lit_core_set,
+	.get = metis_param_lit_core_get,
+};
+module_param_cb(add_mi_viptask_sched_lit_core, &metis_param_add_lit_core_ops, NULL, 0664);
+MODULE_PARM_DESC(add_mi_viptask_sched_lit_core, "Bind tasks to LITTLE core cluster");
+
+static const struct kernel_param_ops metis_param_del_lit_core_ops = {
+	.set = metis_param_del_lit_core_set,
+	.get = metis_param_lit_core_get,
+};
+module_param_cb(del_mi_viptask_sched_lit_core, &metis_param_del_lit_core_ops, NULL, 0664);
+MODULE_PARM_DESC(del_mi_viptask_sched_lit_core, "Unbind tasks from LITTLE core cluster");
+
+/* Link scheduling parameters */
+static int vip_link_enable = 1;
+module_param_named(vip_link_enable, vip_link_enable, int, 0664);
+MODULE_PARM_DESC(vip_link_enable, "Control VIP link scheduling");
+
+static int vip_link_async_binder = 0;
+module_param_named(vip_link_async_binder, vip_link_async_binder, int, 0664);
+MODULE_PARM_DESC(vip_link_async_binder, "Control VIP link async binder scheduling");
+
+/* Driver version node for onServiceStart probe */
+static int metis_param_version_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "1.0\n");
+}
+
+static const struct kernel_param_ops metis_param_version_ops = {
+	.get = metis_param_version_get,
+};
+module_param_cb(version, &metis_param_version_ops, NULL, 0444);
+MODULE_PARM_DESC(version, "Metis driver version");
+
+/* System Server TGID and boost configuration */
+static int sserver_tgid = 0;
+module_param_named(sserver_tgid, sserver_tgid, int, 0664);
+MODULE_PARM_DESC(sserver_tgid, "System server TGID");
+
+static int mi_boost_duration = 2000;
+module_param_named(mi_boost_duration, mi_boost_duration, int, 0664);
+MODULE_PARM_DESC(mi_boost_duration, "Default task boost duration in ms");
+
+static int metis_param_boost_task_set(const char *val, const struct kernel_param *kp)
+{
+	int tid;
+
+	if (kstrtoint(val, 10, &tid))
+		return -EINVAL;
+	return metis_task_boost(tid, mi_boost_duration);
+}
+
+static int metis_param_boost_task_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static const struct kernel_param_ops metis_param_boost_task_ops = {
+	.set = metis_param_boost_task_set,
+	.get = metis_param_boost_task_get,
+};
+module_param_cb(boost_task, &metis_param_boost_task_ops, NULL, 0664);
+MODULE_PARM_DESC(boost_task, "Trigger task boost for TID");
+
+/* Auxiliary module parameters referenced by init scripts & services */
+static int minor_window_app;
+module_param_named(minor_window_app, minor_window_app, int, 0664);
+
+static int mi_fboost_enable = 1;
+module_param_named(mi_fboost_enable, mi_fboost_enable, int, 0664);
+
+static int binder_from_pid;
+module_param_named(binder_from_pid, binder_from_pid, int, 0664);
+
+static int buffer_tx_count;
+module_param_named(buffer_tx_count, buffer_tx_count, int, 0664);
+
+static int cold_start_app_tgid;
+module_param_named(cold_start_app_tgid, cold_start_app_tgid, int, 0664);
+
+static int force_cluster_sched_enable;
+module_param_named(force_cluster_sched_enable, force_cluster_sched_enable, int, 0664);
+
+static int force_forbidden_walt_lb;
+module_param_named(force_forbidden_walt_lb, force_forbidden_walt_lb, int, 0664);
+
+static int force_viptask_select_rq;
+module_param_named(force_viptask_select_rq, force_viptask_select_rq, int, 0664);
+
+static int ip_prefer_cluster;
+module_param_named(ip_prefer_cluster, ip_prefer_cluster, int, 0664);
+
+static int metis_schlat_enable;
+module_param_named(metis_schlat_enable, metis_schlat_enable, int, 0664);
+
+static int metis_schlat_monitor;
+module_param_named(metis_schlat_monitor, metis_schlat_monitor, int, 0664);
+
+static int metis_wakeup_enable;
+module_param_named(metis_wakeup_enable, metis_wakeup_enable, int, 0664);
+
+static int metis_wakeup_task;
+module_param_named(metis_wakeup_task, metis_wakeup_task, int, 0664);
+
+static int mi_lock_blocked_pid;
+module_param_named(mi_lock_blocked_pid, mi_lock_blocked_pid, int, 0664);
+
+static int mi_viptask_balance;
+module_param_named(mi_viptask_balance, mi_viptask_balance, int, 0664);
+
+static int protect_cs;
+module_param_named(protect_cs, protect_cs, int, 0664);
+
+static int render_prefer_cluster;
+module_param_named(render_prefer_cluster, render_prefer_cluster, int, 0664);
+
+static int rt_binder_client;
+module_param_named(rt_binder_client, rt_binder_client, int, 0664);
+
+static int speed_touch_enable = 1;
+module_param_named(speed_touch_enable, speed_touch_enable, int, 0664);
+
+static int stask_prefer_cluster;
+module_param_named(stask_prefer_cluster, stask_prefer_cluster, int, 0664);
+
+static int vip_prefer_freq;
+module_param_named(vip_prefer_freq, vip_prefer_freq, int, 0664);
+
+/*
+ * Cluster affinity and task rebind parameters configured by init.target.rc
+ */
+static char add_rebind_task_lit[64];
+module_param_string(add_rebind_task_lit, add_rebind_task_lit, sizeof(add_rebind_task_lit), 0664);
+
+static char add_rebind_task_mid[64];
+module_param_string(add_rebind_task_mid, add_rebind_task_mid, sizeof(add_rebind_task_mid), 0664);
+
+static char add_rebind_task_big[64];
+module_param_string(add_rebind_task_big, add_rebind_task_big, sizeof(add_rebind_task_big), 0664);
+
+static char del_rebind_task_lit[64];
+module_param_string(del_rebind_task_lit, del_rebind_task_lit, sizeof(del_rebind_task_lit), 0664);
+
+static char del_rebind_task_mid[64];
+module_param_string(del_rebind_task_mid, del_rebind_task_mid, sizeof(del_rebind_task_mid), 0664);
+
+static char del_rebind_task_big[64];
+module_param_string(del_rebind_task_big, del_rebind_task_big, sizeof(del_rebind_task_big), 0664);
+
+static char add_lclus_affinity_uidlist[64];
+module_param_string(add_lclus_affinity_uidlist, add_lclus_affinity_uidlist, sizeof(add_lclus_affinity_uidlist), 0664);
+
+static char del_lclus_affinity_uidlist[64];
+module_param_string(del_lclus_affinity_uidlist, del_lclus_affinity_uidlist, sizeof(del_lclus_affinity_uidlist), 0664);
+
+static char add_mclus_affinity_uidlist[64];
+module_param_string(add_mclus_affinity_uidlist, add_mclus_affinity_uidlist, sizeof(add_mclus_affinity_uidlist), 0664);
+
+static char del_mclus_affinity_uidlist[64];
+module_param_string(del_mclus_affinity_uidlist, del_mclus_affinity_uidlist, sizeof(del_mclus_affinity_uidlist), 0664);
+
+static char add_bclus_affinity_uidlist[64];
+module_param_string(add_bclus_affinity_uidlist, add_bclus_affinity_uidlist, sizeof(add_bclus_affinity_uidlist), 0664);
+
+static char del_bclus_affinity_uidlist[64];
+module_param_string(del_bclus_affinity_uidlist, del_bclus_affinity_uidlist, sizeof(del_bclus_affinity_uidlist), 0664);
+
+static char reset_clus_affinity_uidlist[64];
+module_param_string(reset_clus_affinity_uidlist, reset_clus_affinity_uidlist, sizeof(reset_clus_affinity_uidlist), 0664);
+
 
 /* Diagnostic event counters */
 static atomic_t metis_task_boost_events = ATOMIC_INIT(0);
@@ -157,6 +506,12 @@ struct metis_client_ctx {
 };
 
 /*
+ * Global async binder tracking
+ */
+static pid_t metis_async_binder_tid;
+static DEFINE_MUTEX(metis_async_binder_mutex);
+
+/*
  * Permission verification
  */
 static bool metis_is_authorized(void)
@@ -166,6 +521,24 @@ static bool metis_is_authorized(void)
 	if (uid_eq(uid, GLOBAL_ROOT_UID) ||
 	    uid_eq(uid, KUIDT_INIT(AID_SYSTEM)) ||
 	    capable(CAP_SYS_NICE))
+		return true;
+
+	return false;
+}
+
+static bool metis_task_authorized(struct task_struct *task)
+{
+	kuid_t uid = current_euid();
+
+	if (metis_is_authorized())
+		return true;
+
+	/*
+	 * Allow unprivileged processes (e.g. com.miui.home, untrusted_app)
+	 * to boost threads within their own thread group or matching UID.
+	 */
+	if (task && (same_thread_group(task, current) ||
+		     uid_eq(task_uid(task), uid)))
 		return true;
 
 	return false;
@@ -361,7 +734,7 @@ static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
 	else
 		attr.sched_util_min = -1; /* Reset clamp to default */
 
-	return sched_setattr(p, &attr);
+	return sched_setattr_nocheck(p, &attr);
 #else
 	return -EOPNOTSUPP;
 #endif
@@ -440,7 +813,7 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 	struct task_struct *task;
 	int ret = 0;
 
-	if (tid <= 0)
+	if (tid < 0)
 		return -EINVAL;
 
 	if (duration_ms < 0)
@@ -449,17 +822,25 @@ static int metis_task_boost(pid_t tid, int duration_ms)
 	if (duration_ms > MAX_BOOST_DURATION_MS)
 		duration_ms = MAX_BOOST_DURATION_MS;
 
-	if (!metis_is_authorized())
-		return -EPERM;
-
-	rcu_read_lock();
-	task = find_task_by_vpid(tid);
-	if (!task) {
+	if (tid == 0) {
+		task = current;
+		get_task_struct(task);
+		tid = task->pid;
+	} else {
+		rcu_read_lock();
+		task = find_task_by_vpid(tid);
+		if (!task) {
+			rcu_read_unlock();
+			return -ESRCH;
+		}
+		get_task_struct(task);
 		rcu_read_unlock();
-		return -ESRCH;
 	}
-	get_task_struct(task);
-	rcu_read_unlock();
+
+	if (!metis_task_authorized(task)) {
+		put_task_struct(task);
+		return -EPERM;
+	}
 
 	if (task->flags & PF_EXITING) {
 		put_task_struct(task);
@@ -740,6 +1121,7 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 	 * Direct integer commands (passed from Android framework)
 	 */
 	case METIS_CMD_GET_UI_TOKEN:
+	case METIS_CMD_UI_TOKEN_ALT:
 		atomic_inc(&metis_ui_tokens);
 		return 0;
 
@@ -747,9 +1129,15 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 		atomic_dec_if_positive(&metis_ui_tokens);
 		return 0;
 
+	case METIS_CMD_RENDER_BOOST_4:
 	case METIS_CMD_FRAME_BOOST_TOKEN:
 	case METIS_IOC_FRAME_BOOST_TOKEN:
+	case METIS_CMD_RENDER_BOOST_19:
 		atomic_inc(&metis_frame_boost_events);
+		return 0;
+
+	case METIS_CMD_NOTIFY_ON_SCROLL:
+	case METIS_CMD_NOTIFY_STOP_SCROLL:
 		return 0;
 
 	case METIS_CMD_SET_DYNAMIC_VIP: {
@@ -781,20 +1169,26 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 		if (copy_from_user(&vip, argp, sizeof(vip)))
 			return -EFAULT;
 		ret = metis_task_boost(vip.tid, vip.duration_ms);
-		if (!ret && ctx)
-			ctx->async_binder_tid = vip.tid;
+		if (!ret) {
+			mutex_lock(&metis_async_binder_mutex);
+			metis_async_binder_tid = (vip.tid == 0) ? current->pid : vip.tid;
+			mutex_unlock(&metis_async_binder_mutex);
+		}
 		return ret;
 	}
 
-	case METIS_CMD_RELEASE_ASYNC_BINDER_LINK:
-		/* Release async binder transaction boost */
-		if (ctx && ctx->async_binder_tid > 0) {
-			int ret = metis_task_boost(ctx->async_binder_tid, 0);
+	case METIS_CMD_RELEASE_ASYNC_BINDER_LINK: {
+		pid_t ab_tid = 0;
 
-			ctx->async_binder_tid = 0;
-			return ret;
-		}
+		mutex_lock(&metis_async_binder_mutex);
+		ab_tid = metis_async_binder_tid;
+		metis_async_binder_tid = 0;
+		mutex_unlock(&metis_async_binder_mutex);
+
+		if (ab_tid > 0)
+			return metis_task_boost(ab_tid, 0);
 		return 0;
+	}
 
 	/*
 	 * Confirmed _IOC encoded commands
@@ -905,6 +1299,43 @@ static const struct file_operations metis_fops = {
 };
 
 /*
+ * Secondary Device File Operations for /dev/metis_link
+ */
+static long metis_link_unlocked_ioctl(struct file *filp, unsigned int cmd,
+				      unsigned long arg)
+{
+	switch (cmd) {
+	case METIS_LINK_IOCTL_SET_BOOST:
+		atomic_inc(&metis_ui_tokens);
+		return 0;
+
+	case METIS_LINK_IOCTL_CLEAN_BOOST:
+		atomic_dec_if_positive(&metis_ui_tokens);
+		return 0;
+
+	default:
+		return -EINVAL;
+	}
+}
+
+#ifdef CONFIG_COMPAT
+static long metis_link_compat_ioctl(struct file *filp, unsigned int cmd,
+				    unsigned long arg)
+{
+	return metis_link_unlocked_ioctl(filp, cmd, arg);
+}
+#endif
+
+static const struct file_operations metis_link_fops = {
+	.owner          = THIS_MODULE,
+	.unlocked_ioctl = metis_link_unlocked_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl   = metis_link_compat_ioctl,
+#endif
+	.llseek         = noop_llseek,
+};
+
+/*
  * Sysfs Attributes under /sys/class/misc/metis/
  */
 static ssize_t version_show(struct device *dev,
@@ -997,6 +1428,286 @@ static ssize_t cluster_boost_status_show(
 }
 static DEVICE_ATTR_RO(cluster_boost_status);
 
+static ssize_t mi_viptask_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t mi_viptask_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	int ret = metis_parse_and_boost_tids(buf, count, 2000, false);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(mi_viptask);
+
+static ssize_t add_mi_viptask_sched_priority_show(struct device *dev,
+						  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t add_mi_viptask_sched_priority_store(struct device *dev,
+						   struct device_attribute *attr,
+						   const char *buf, size_t count)
+{
+	int ret = metis_parse_and_boost_tids(buf, count, 2000, false);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(add_mi_viptask_sched_priority);
+
+static ssize_t del_mi_viptask_sched_priority_show(struct device *dev,
+						  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t del_mi_viptask_sched_priority_store(struct device *dev,
+						   struct device_attribute *attr,
+						   const char *buf, size_t count)
+{
+	int ret = metis_parse_and_boost_tids(buf, count, 0, true);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(del_mi_viptask_sched_priority);
+
+static ssize_t add_mi_viptask_enqueue_boost_show(struct device *dev,
+						 struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t add_mi_viptask_enqueue_boost_store(struct device *dev,
+						  struct device_attribute *attr,
+						  const char *buf, size_t count)
+{
+	int ret = metis_parse_and_boost_tids(buf, count, 2000, false);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(add_mi_viptask_enqueue_boost);
+
+static ssize_t del_mi_viptask_enqueue_boost_show(struct device *dev,
+						 struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t del_mi_viptask_enqueue_boost_store(struct device *dev,
+						  struct device_attribute *attr,
+						  const char *buf, size_t count)
+{
+	int ret = metis_parse_and_boost_tids(buf, count, 0, true);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(del_mi_viptask_enqueue_boost);
+
+static ssize_t add_mi_viptask_sched_lit_core_show(struct device *dev,
+						  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "0\n");
+}
+
+static ssize_t add_mi_viptask_sched_lit_core_store(struct device *dev,
+						   struct device_attribute *attr,
+						   const char *buf, size_t count)
+{
+	metis_param_add_lit_core_set(buf, NULL);
+	return count;
+}
+static DEVICE_ATTR_RW(add_mi_viptask_sched_lit_core);
+
+static ssize_t del_mi_viptask_sched_lit_core_show(struct device *dev,
+						  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "0\n");
+}
+
+static ssize_t del_mi_viptask_sched_lit_core_store(struct device *dev,
+						   struct device_attribute *attr,
+						   const char *buf, size_t count)
+{
+	metis_param_del_lit_core_set(buf, NULL);
+	return count;
+}
+static DEVICE_ATTR_RW(del_mi_viptask_sched_lit_core);
+
+static ssize_t vip_link_enable_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", vip_link_enable);
+}
+
+static ssize_t vip_link_enable_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	vip_link_enable = !!val;
+	return count;
+}
+static DEVICE_ATTR_RW(vip_link_enable);
+
+static ssize_t vip_link_async_binder_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", vip_link_async_binder);
+}
+
+static ssize_t vip_link_async_binder_store(struct device *dev,
+					   struct device_attribute *attr,
+					   const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	vip_link_async_binder = !!val;
+	return count;
+}
+static DEVICE_ATTR_RW(vip_link_async_binder);
+
+static ssize_t sserver_tgid_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", sserver_tgid);
+}
+
+static ssize_t sserver_tgid_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	sserver_tgid = val;
+	return count;
+}
+static DEVICE_ATTR_RW(sserver_tgid);
+
+static ssize_t mi_boost_duration_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mi_boost_duration);
+}
+
+static ssize_t mi_boost_duration_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	if (val > 0)
+		mi_boost_duration = val;
+	return count;
+}
+static DEVICE_ATTR_RW(mi_boost_duration);
+
+static ssize_t boost_task_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t boost_task_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	int tid;
+
+	if (kstrtoint(buf, 10, &tid))
+		return -EINVAL;
+	metis_task_boost(tid, mi_boost_duration);
+	return count;
+}
+static DEVICE_ATTR_RW(boost_task);
+
+/*
+ * Dynamic sysfs compatibility kobjects for gaea and migt
+ */
+static struct kobject *gaea_kobj;
+static struct kobject *gaea_params_kobj;
+static struct kobject *migt_kobj;
+static struct kobject *migt_params_kobj;
+
+static int mi_gaea_enable = 1;
+
+static ssize_t gaea_enable_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mi_gaea_enable);
+}
+
+static ssize_t gaea_enable_store(struct kobject *kobj,
+				 struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val))
+		return -EINVAL;
+	mi_gaea_enable = !!val;
+	return count;
+}
+
+static struct kobj_attribute gaea_enable_attr =
+	__ATTR(mi_gaea_enable, 0664, gaea_enable_show, gaea_enable_store);
+
+static struct attribute *gaea_attrs[] = {
+	&gaea_enable_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group gaea_attr_group = {
+	.attrs = gaea_attrs,
+};
+
+static ssize_t migt_viptask_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&metis_active_boosted_tasks));
+}
+
+static ssize_t migt_viptask_store(struct kobject *kobj,
+				  struct kobj_attribute *attr,
+				  const char *buf, size_t count)
+{
+	int ret = metis_parse_and_boost_tids(buf, count, 2000, false);
+
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute migt_viptask_attr =
+	__ATTR(mi_viptask, 0664, migt_viptask_show, migt_viptask_store);
+
+static struct attribute *migt_attrs[] = {
+	&migt_viptask_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group migt_attr_group = {
+	.attrs = migt_attrs,
+};
+
 static struct attribute *metis_attrs[] = {
 	&dev_attr_version.attr,
 	&dev_attr_is_break_enable.attr,
@@ -1006,6 +1717,18 @@ static struct attribute *metis_attrs[] = {
 	&dev_attr_migroup_count.attr,
 	&dev_attr_active_boosted_tasks.attr,
 	&dev_attr_cluster_boost_status.attr,
+	&dev_attr_mi_viptask.attr,
+	&dev_attr_add_mi_viptask_sched_priority.attr,
+	&dev_attr_del_mi_viptask_sched_priority.attr,
+	&dev_attr_add_mi_viptask_enqueue_boost.attr,
+	&dev_attr_del_mi_viptask_enqueue_boost.attr,
+	&dev_attr_add_mi_viptask_sched_lit_core.attr,
+	&dev_attr_del_mi_viptask_sched_lit_core.attr,
+	&dev_attr_vip_link_enable.attr,
+	&dev_attr_vip_link_async_binder.attr,
+	&dev_attr_sserver_tgid.attr,
+	&dev_attr_mi_boost_duration.attr,
+	&dev_attr_boost_task.attr,
 	NULL,
 };
 
@@ -1023,7 +1746,14 @@ static struct miscdevice metis_misc_dev = {
 	.name   = DRIVER_NAME,
 	.fops   = &metis_fops,
 	.groups = metis_attr_groups,
-	.mode   = 0660,
+	.mode   = 0666,
+};
+
+static struct miscdevice metis_link_misc_dev = {
+	.minor  = MISC_DYNAMIC_MINOR,
+	.name   = "metis_link",
+	.fops   = &metis_link_fops,
+	.mode   = 0666,
 };
 
 /*
@@ -1091,6 +1821,38 @@ static void metis_check_abi_assertions(void)
 			 "METIS_IOC_SF_GET_TOKEN encoding mismatch");
 	BUILD_BUG_ON_MSG(METIS_IOC_SF_RELEASE_TOKEN != 0x00005511,
 			 "METIS_IOC_SF_RELEASE_TOKEN encoding mismatch");
+
+	/* Direct integer commands for /dev/metis */
+	BUILD_BUG_ON_MSG(METIS_CMD_GET_UI_TOKEN != 0,
+			 "METIS_CMD_GET_UI_TOKEN mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_UI_TOKEN_ALT != 1,
+			 "METIS_CMD_UI_TOKEN_ALT mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_RELEASE_UI_TOKEN != 3,
+			 "METIS_CMD_RELEASE_UI_TOKEN mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_RENDER_BOOST_4 != 4,
+			 "METIS_CMD_RENDER_BOOST_4 mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_FRAME_BOOST_TOKEN != 6,
+			 "METIS_CMD_FRAME_BOOST_TOKEN mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_SET_DYNAMIC_VIP != 8,
+			 "METIS_CMD_SET_DYNAMIC_VIP mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_RELEASE_DYNAMIC_VIP != 9,
+			 "METIS_CMD_RELEASE_DYNAMIC_VIP mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_REQ_ASYNC_BINDER_LINK != 10,
+			 "METIS_CMD_REQ_ASYNC_BINDER_LINK mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_RELEASE_ASYNC_BINDER_LINK != 11,
+			 "METIS_CMD_RELEASE_ASYNC_BINDER_LINK mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_RENDER_BOOST_19 != 19,
+			 "METIS_CMD_RENDER_BOOST_19 mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_NOTIFY_ON_SCROLL != 20,
+			 "METIS_CMD_NOTIFY_ON_SCROLL mismatch");
+	BUILD_BUG_ON_MSG(METIS_CMD_NOTIFY_STOP_SCROLL != 21,
+			 "METIS_CMD_NOTIFY_STOP_SCROLL mismatch");
+
+	/* Direct integer commands for /dev/metis_link */
+	BUILD_BUG_ON_MSG(METIS_LINK_IOCTL_SET_BOOST != 3,
+			 "METIS_LINK_IOCTL_SET_BOOST mismatch");
+	BUILD_BUG_ON_MSG(METIS_LINK_IOCTL_CLEAN_BOOST != 4,
+			 "METIS_LINK_IOCTL_CLEAN_BOOST mismatch");
 }
 
 /*
@@ -1150,6 +1912,33 @@ static int __init metis_init(void)
 		return ret;
 	}
 
+	ret = misc_register(&metis_link_misc_dev);
+	if (ret)
+		pr_warn("metis: failed to register misc device metis_link: %d\n", ret);
+
+	/* Register dynamic sysfs compatibility groups for gaea and migt */
+	if (module_kset) {
+		gaea_kobj = kobject_create_and_add("gaea", &module_kset->kobj);
+		if (gaea_kobj) {
+			gaea_params_kobj = kobject_create_and_add("parameters", gaea_kobj);
+			if (gaea_params_kobj) {
+				ret = sysfs_create_group(gaea_params_kobj, &gaea_attr_group);
+				if (ret)
+					pr_warn("metis: failed to create gaea sysfs group: %d\n", ret);
+			}
+		}
+
+		migt_kobj = kobject_create_and_add("migt", &module_kset->kobj);
+		if (migt_kobj) {
+			migt_params_kobj = kobject_create_and_add("parameters", migt_kobj);
+			if (migt_params_kobj) {
+				ret = sysfs_create_group(migt_params_kobj, &migt_attr_group);
+				if (ret)
+					pr_warn("metis: failed to create migt sysfs group: %d\n", ret);
+			}
+		}
+	}
+
 	pr_info("metis: driver initialized (v%s) on SM8250 / pipa\n",
 		DRIVER_VERSION);
 	return 0;
@@ -1162,6 +1951,27 @@ static void __exit metis_exit(void)
 	struct metis_latency_group *g_entry, *g_tmp;
 	int i;
 
+	if (migt_params_kobj) {
+		sysfs_remove_group(migt_params_kobj, &migt_attr_group);
+		kobject_put(migt_params_kobj);
+		migt_params_kobj = NULL;
+	}
+	if (migt_kobj) {
+		kobject_put(migt_kobj);
+		migt_kobj = NULL;
+	}
+
+	if (gaea_params_kobj) {
+		sysfs_remove_group(gaea_params_kobj, &gaea_attr_group);
+		kobject_put(gaea_params_kobj);
+		gaea_params_kobj = NULL;
+	}
+	if (gaea_kobj) {
+		kobject_put(gaea_kobj);
+		gaea_kobj = NULL;
+	}
+
+	misc_deregister(&metis_link_misc_dev);
 	misc_deregister(&metis_misc_dev);
 	cpufreq_unregister_notifier(&metis_cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
 

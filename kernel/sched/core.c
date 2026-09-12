@@ -1490,17 +1490,18 @@ static void uclamp_post_fork(struct task_struct *p)
 #ifdef CONFIG_SMP
 unsigned int uclamp_task(struct task_struct *p)
 {
-	unsigned long raw_util, min_clamp, max_clamp, util;
+	unsigned long raw_util, min_clamp, max_clamp, eff_min, util;
 
 	raw_util = task_util_est(p);
 	min_clamp = uclamp_eff_value(p, UCLAMP_MIN);
 	max_clamp = uclamp_eff_value(p, UCLAMP_MAX);
 
-	util = max(raw_util, min_clamp);
-	util = min(util, max_clamp);
+	eff_min = min(min_clamp, max_clamp);
+	util = min(max(raw_util, eff_min), max_clamp);
+	util = min_t(unsigned long, util, capacity_orig_of(task_cpu(p)));
 
 	trace_sched_uclamp_util(task_cpu(p), p->pid, raw_util,
-				min_clamp, max_clamp, util,
+				eff_min, max_clamp, util,
 				capacity_orig_of(task_cpu(p)), "uclamp_task");
 
 	return util;

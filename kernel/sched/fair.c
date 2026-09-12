@@ -8069,10 +8069,11 @@ static void find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 
 		/*
 		 * if we are in prefer_idle and have found an idle cpu,
-		 * break from searching more groups based on the uclamp boost and
-		 * group cpu capacity. For !prefer_idle && prefer_high_cap case,
-		 * don't iterate lower capacity CPUs unless the task can't be
-		 * accommodated in the higher capacity CPUs.
+		 * break from searching more groups based on the uclamp
+		 * boost and group cpu capacity. For !prefer_idle &&
+		 * prefer_high_cap case, don't iterate lower capacity
+		 * CPUs unless the task can't be accommodated in the
+		 * higher capacity CPUs.
 		 */
 		if ((prefer_idle && best_idle_cpu != -1) ||
 		    (prefer_high_cap &&
@@ -8279,18 +8280,36 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 
 			/*
 			 * In WALT, also apply uclamp effective clamping so that
-			 * Energy-Aware Scheduling placement accounts for uclamp_min/max!
+			 * Energy-Aware Scheduling accounts for uclamp_min/max!
 			 */
 			if (uclamp_is_used()) {
-				unsigned long uc_min = uclamp_eff_value(p, UCLAMP_MIN);
-				unsigned long uc_max = uclamp_eff_value(p, UCLAMP_MAX);
+				unsigned long uc_min =
+					uclamp_rq_get(cpu_rq(cpu), UCLAMP_MIN);
+				unsigned long uc_max =
+					uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
 				unsigned long raw_cpu_util = cpu_util;
+				unsigned long eff_min;
 
-				cpu_util = min(max(cpu_util, min(uc_min, uc_max)), uc_max);
+				if (cpu == dst_cpu) {
+					unsigned long p_min =
+						uclamp_eff_value(p, UCLAMP_MIN);
+					unsigned long p_max =
+						uclamp_eff_value(p, UCLAMP_MAX);
 
-				trace_sched_uclamp_util(cpu, p->pid, raw_cpu_util,
-							uc_min, uc_max, cpu_util,
-							cpu_cap, "walt_energy");
+					uc_min = max(uc_min, p_min);
+					uc_max = max(uc_max, p_max);
+				}
+
+				eff_min = min(uc_min, uc_max);
+				cpu_util = min(max(cpu_util, eff_min), uc_max);
+				cpu_util = min_t(unsigned long, cpu_util,
+						 cpu_cap);
+
+				trace_sched_uclamp_util(cpu, p->pid,
+							raw_cpu_util,
+							uc_min, uc_max,
+							cpu_util, cpu_cap,
+							"walt_energy");
 			}
 #else
 			unsigned int util_cfs;

@@ -317,11 +317,13 @@ static bool metis_is_destination_service(struct task_struct *task)
 
 static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned int cmd)
 {
-	kuid_t caller_euid = current_euid();
-	kuid_t caller_uid = current_uid();
+	const struct cred *caller_cred = current_cred();
+	const struct cred *dest_cred;
+	kuid_t caller_euid = caller_cred->euid;
+	kuid_t caller_uid = caller_cred->uid;
 	kuid_t dest_euid;
 	kuid_t dest_uid;
-	uid_t caller_raw_uid;
+	kuid_t app_start_uid;
 	bool caller_home;
 	bool dest_service;
 	bool dest_home;
@@ -329,9 +331,30 @@ static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned 
 	if (!task)
 		return false;
 
-	dest_euid = task_euid(task);
-	dest_uid = task_uid(task);
-	caller_raw_uid = from_kuid(&init_user_ns, caller_euid);
+	rcu_read_lock();
+	dest_cred = __task_cred(task);
+	if (!dest_cred) {
+		rcu_read_unlock();
+		return false;
+	}
+
+	/* Prevent namespace confusion: caller and destination must share the same user namespace */
+	if (caller_cred->user_ns != dest_cred->user_ns) {
+		rcu_read_unlock();
+		return false;
+	}
+
+	dest_uid = dest_cred->uid;
+	dest_euid = dest_cred->euid;
+	rcu_read_unlock();
+
+	if (!uid_valid(caller_uid) || !uid_valid(caller_euid) ||
+	    !uid_valid(dest_uid) || !uid_valid(dest_euid))
+		return false;
+
+	app_start_uid = make_kuid(caller_cred->user_ns, AID_APP_START);
+	if (!uid_valid(app_start_uid))
+		return false;
 
 	/*
 	 * 1. Intra-UID linking for non-system applications (UID >= 10000):
@@ -339,17 +362,18 @@ static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned 
 	 * and the verified UID is >= AID_APP_START (10000).
 	 * Both real and effective UIDs must match to prevent privilege escalations.
 	 */
-	if (caller_raw_uid >= AID_APP_START &&
-	    uid_eq(caller_euid, dest_euid) &&
-	    uid_eq(caller_uid, dest_uid)) {
+	if (uid_gte(caller_uid, app_start_uid) &&
+	    uid_gte(caller_euid, app_start_uid) &&
+	    uid_eq(caller_uid, dest_uid) &&
+	    uid_eq(caller_euid, dest_euid)) {
 		atomic_inc(&metis_async_binder_auth_success);
 		pr_info_ratelimited("metis: authorized intra-app async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
 				    current->group_leader ? current->group_leader->comm : current->comm,
 				    task_tgid_vnr(current),
-				    caller_raw_uid,
+				    from_kuid(caller_cred->user_ns, caller_uid),
 				    task->group_leader ? task->group_leader->comm : task->comm,
 				    task->pid,
-				    from_kuid(&init_user_ns, dest_euid),
+				    from_kuid(caller_cred->user_ns, dest_uid),
 				    cmd);
 		return true;
 	}
@@ -368,10 +392,10 @@ static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned 
 		pr_info_ratelimited("metis: authorized async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
 				    current->group_leader ? current->group_leader->comm : current->comm,
 				    task_tgid_vnr(current),
-				    caller_raw_uid,
+				    from_kuid(caller_cred->user_ns, caller_uid),
 				    task->group_leader ? task->group_leader->comm : task->comm,
 				    task->pid,
-				    from_kuid(&init_user_ns, dest_euid),
+				    from_kuid(caller_cred->user_ns, dest_uid),
 				    cmd);
 		return true;
 	}
@@ -381,10 +405,10 @@ static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned 
 		pr_info_ratelimited("metis: authorized service-to-launcher link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
 				    current->group_leader ? current->group_leader->comm : current->comm,
 				    task_tgid_vnr(current),
-				    caller_raw_uid,
+				    from_kuid(caller_cred->user_ns, caller_uid),
 				    task->group_leader ? task->group_leader->comm : task->comm,
 				    task->pid,
-				    from_kuid(&init_user_ns, dest_euid),
+				    from_kuid(caller_cred->user_ns, dest_uid),
 				    cmd);
 		return true;
 	}
@@ -393,10 +417,10 @@ static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned 
 	pr_warn_ratelimited("metis: denied async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
 			    current->group_leader ? current->group_leader->comm : current->comm,
 			    task_tgid_vnr(current),
-			    caller_raw_uid,
+			    from_kuid(caller_cred->user_ns, caller_uid),
 			    task->group_leader ? task->group_leader->comm : task->comm,
 			    task->pid,
-			    from_kuid(&init_user_ns, dest_euid),
+			    from_kuid(caller_cred->user_ns, dest_uid),
 			    cmd);
 	return false;
 }
@@ -1090,6 +1114,9 @@ static int metis_cluster_boost_end(
  */
 static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
 {
+	if (!p)
+		return -EINVAL;
+
 #ifdef CONFIG_UCLAMP_TASK
 	struct sched_attr attr;
 
@@ -1105,7 +1132,7 @@ static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
 
 	return sched_setattr_nocheck(p, &attr);
 #else
-	return -EOPNOTSUPP;
+	return 0;
 #endif
 }
 
@@ -1274,11 +1301,17 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 
 		mutex_lock(&metis_task_boost_mutex);
 		list_for_each_entry(pos, &metis_task_boost_list, node) {
-			if (pos->pid == tid ||
-			    pos->task == task ||
-			    (pos->caller_task && pos->caller_task == current)) {
-				entry = pos;
-				break;
+			if (tid > 0) {
+				if (pos->pid == tid || pos->task == task) {
+					entry = pos;
+					break;
+				}
+			} else {
+				if (pos->pid == current->pid || pos->task == current ||
+				    (pos->caller_task && pos->caller_task == current)) {
+					entry = pos;
+					break;
+				}
 			}
 		}
 
@@ -1336,9 +1369,11 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 
 	/* Apply uclamp boost */
 	ret = metis_apply_task_uclamp(task, 1);
-	if (ret) {
-		put_task_struct(task);
-		return ret;
+	if (ret && ret != -EOPNOTSUPP && ret != -ENOSYS) {
+		if (ret == -ESRCH) {
+			put_task_struct(task);
+			return ret;
+		}
 	}
 
 	/* Prioritize launcher threads on Prime-core Cortex-A77 and apply uclamp */
@@ -1351,9 +1386,11 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 		if (task && metis_is_task_miui_home(task) && task != current)
 			metis_prioritize_launcher_thread(task);
 	} else if (should_cluster_pin && task && !(task->flags & PF_EXITING)) {
+		cpumask_t allowed_perf_mask;
+
 		cpumask_or(&perf_mask, &metis_gold_mask, &metis_prime_mask);
-		if (!cpumask_empty(&perf_mask) && cpumask_intersects(&perf_mask, cpu_online_mask))
-			set_cpus_allowed_ptr(task, &perf_mask);
+		if (cpumask_and(&allowed_perf_mask, &perf_mask, cpu_online_mask))
+			set_cpus_allowed_ptr(task, &allowed_perf_mask);
 	}
 
 	mutex_lock(&metis_task_boost_mutex);
@@ -1369,6 +1406,11 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 		entry->expiry = ktime_add_ms(ktime_get(), duration_ms);
 		entry->active = true;
 		if (should_prime_boost) {
+			if (entry->is_gold_boosted) {
+				entry->is_gold_boosted = false;
+				if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_GOLD].refcount) == 0)
+					metis_cluster_update_policy(METIS_CLUSTER_GOLD);
+			}
 			if (!entry->is_prime_boosted) {
 				entry->is_prime_boosted = true;
 				if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 1)
@@ -1380,7 +1422,7 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 				entry->caller_task = current;
 			}
 		} else if (should_gold_freq_boost) {
-			if (!entry->is_gold_boosted) {
+			if (!entry->is_gold_boosted && !entry->is_prime_boosted) {
 				entry->is_gold_boosted = true;
 				if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_GOLD].refcount) == 1)
 					metis_cluster_update_policy(METIS_CLUSTER_GOLD);

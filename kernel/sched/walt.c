@@ -176,7 +176,7 @@ __read_mostly unsigned int sysctl_sched_freq_reporting_policy;
 
 static int __init set_sched_ravg_window(char *str)
 {
-	unsigned int window_size;
+	int window_size;
 
 	get_option(&str, &window_size);
 
@@ -194,7 +194,7 @@ early_param("sched_ravg_window", set_sched_ravg_window);
 
 static int __init set_sched_predl(char *str)
 {
-	unsigned int predl;
+	int predl;
 
 	get_option(&str, &predl);
 	sched_predl = !!predl;
@@ -365,7 +365,7 @@ bool early_detection_notify(struct rq *rq, u64 wallclock)
 
 	rq->ed_task = NULL;
 
-	if (!is_ed_enabled() || !rq->cfs.h_nr_running)
+	if (!is_ed_enabled() || !rq->cfs.h_nr_queued)
 		return 0;
 
 	list_for_each_entry(p, &rq->cfs_tasks, se.group_node) {
@@ -764,7 +764,7 @@ static inline void inter_cluster_migration_fixup
 		printk_deferred("WALT-BUG pid=%u CPU%d -> CPU%d src_crs=%llu is lesser than task_contrib=%llu",
 			p->pid, src_rq->cpu, dest_rq->cpu,
 			src_rq->curr_runnable_sum,
-			p->ravg.curr_window_cpu[task_cpu]);
+			(u64)p->ravg.curr_window_cpu[task_cpu]);
 		walt_task_dump(p);
 		SCHED_BUG_ON(1);
 	}
@@ -774,7 +774,7 @@ static inline void inter_cluster_migration_fixup
 		printk_deferred("WALT-BUG pid=%u CPU%d -> CPU%d src_prs=%llu is lesser than task_contrib=%llu",
 			p->pid, src_rq->cpu, dest_rq->cpu,
 			src_rq->prev_runnable_sum,
-			p->ravg.prev_window_cpu[task_cpu]);
+			(u64)p->ravg.prev_window_cpu[task_cpu]);
 		walt_task_dump(p);
 		SCHED_BUG_ON(1);
 	}
@@ -789,7 +789,7 @@ static inline void inter_cluster_migration_fixup
 			printk_deferred("WALT-BUG pid=%u CPU%d -> CPU%d src_nt_crs=%llu is lesser than task_contrib=%llu",
 				p->pid, src_rq->cpu, dest_rq->cpu,
 				src_rq->nt_curr_runnable_sum,
-				p->ravg.curr_window_cpu[task_cpu]);
+				(u64)p->ravg.curr_window_cpu[task_cpu]);
 			walt_task_dump(p);
 			SCHED_BUG_ON(1);
 		}
@@ -800,7 +800,7 @@ static inline void inter_cluster_migration_fixup
 			printk_deferred("WALT-BUG pid=%u CPU%d -> CPU%d src_nt_prs=%llu is lesser than task_contrib=%llu",
 				p->pid, src_rq->cpu, dest_rq->cpu,
 				src_rq->nt_prev_runnable_sum,
-				p->ravg.prev_window_cpu[task_cpu]);
+				(u64)p->ravg.prev_window_cpu[task_cpu]);
 			walt_task_dump(p);
 			SCHED_BUG_ON(1);
 		}
@@ -2024,7 +2024,7 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 
 	if (!use_cycle_counter) {
 		rq->task_exec_scale = DIV64_U64_ROUNDUP(cpu_cur_freq(cpu) *
-				topology_get_cpu_scale(NULL, cpu),
+				topology_get_cpu_scale(cpu),
 				rq->cluster->max_possible_freq);
 		return;
 	}
@@ -2061,7 +2061,7 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 		SCHED_BUG_ON((s64)time_delta < 0);
 
 		rq->task_exec_scale = DIV64_U64_ROUNDUP(cycles_delta *
-				topology_get_cpu_scale(NULL, cpu),
+				topology_get_cpu_scale(cpu),
 				time_delta * rq->cluster->max_possible_freq);
 		trace_sched_get_task_cpu_cycles(cpu, event,
 				cycles_delta, time_delta, p);
@@ -2278,7 +2278,7 @@ void mark_task_starting(struct task_struct *p)
 
 #define pct_to_min_scaled(tunable) \
 		div64_u64(((u64)sched_ravg_window * tunable *		\
-			 topology_get_cpu_scale(NULL,			\
+			 topology_get_cpu_scale(			\
 			 cluster_first_cpu(sched_cluster[0]))),	\
 			 ((u64)SCHED_CAPACITY_SCALE * 100))
 
@@ -2354,7 +2354,7 @@ static struct sched_cluster *alloc_new_cluster(const struct cpumask *cpus)
 
 	cluster = kzalloc(sizeof(struct sched_cluster), GFP_ATOMIC);
 	if (!cluster) {
-		__WARN_printf("Cluster allocation failed. Possible bad scheduling\n");
+		WARN(1, "Cluster allocation failed. Possible bad scheduling\n");
 		return NULL;
 	}
 
@@ -2372,7 +2372,7 @@ static struct sched_cluster *alloc_new_cluster(const struct cpumask *cpus)
 
 	raw_spin_lock_init(&cluster->load_lock);
 	cluster->cpus = *cpus;
-	cluster->efficiency = topology_get_cpu_scale(NULL, cpumask_first(cpus));
+	cluster->efficiency = topology_get_cpu_scale(cpumask_first(cpus));
 
 	if (cluster->efficiency > max_possible_efficiency)
 		max_possible_efficiency = cluster->efficiency;
@@ -2620,7 +2620,7 @@ static int cpufreq_notifier_trans(struct notifier_block *nb,
 		unsigned long val, void *data)
 {
 	struct cpufreq_freqs *freq = (struct cpufreq_freqs *)data;
-	unsigned int cpu = freq->cpu, new_freq = freq->new;
+	unsigned int cpu = freq->policy->cpu, new_freq = freq->new;
 	unsigned long flags;
 	struct sched_cluster *cluster;
 	struct cpumask policy_cpus = cpu_rq(cpu)->freq_domain_cpumask;
@@ -3177,7 +3177,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 		if (*src_curr_runnable_sum < p->ravg.curr_window_cpu[cpu]) {
 			printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_crs=%llu is lesser than task_contrib=%llu",
 				p->pid, cpu, event, *src_curr_runnable_sum,
-				p->ravg.curr_window_cpu[cpu]);
+				(u64)p->ravg.curr_window_cpu[cpu]);
 			walt_task_dump(p);
 			SCHED_BUG_ON(1);
 		}
@@ -3186,7 +3186,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 		if (*src_prev_runnable_sum < p->ravg.prev_window_cpu[cpu]) {
 			printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_prs=%llu is lesser than task_contrib=%llu",
 				p->pid, cpu, event, *src_prev_runnable_sum,
-				p->ravg.prev_window_cpu[cpu]);
+				(u64)p->ravg.prev_window_cpu[cpu]);
 			walt_task_dump(p);
 			SCHED_BUG_ON(1);
 		}
@@ -3198,7 +3198,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 				printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_nt_crs=%llu is lesser than task_contrib=%llu",
 					p->pid, cpu, event,
 					*src_nt_curr_runnable_sum,
-					p->ravg.curr_window_cpu[cpu]);
+					(u64)p->ravg.curr_window_cpu[cpu]);
 				walt_task_dump(p);
 				SCHED_BUG_ON(1);
 			}
@@ -3210,7 +3210,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 				printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_nt_prs=%llu is lesser than task_contrib=%llu",
 					p->pid, cpu, event,
 					*src_nt_prev_runnable_sum,
-					p->ravg.prev_window_cpu[cpu]);
+					(u64)p->ravg.prev_window_cpu[cpu]);
 				walt_task_dump(p);
 				SCHED_BUG_ON(1);
 			}
@@ -3237,7 +3237,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 		if (*src_curr_runnable_sum < p->ravg.curr_window) {
 			printk_deferred("WALT-UG pid=%u CPU=%d event=%d src_crs=%llu is lesser than task_contrib=%llu",
 				p->pid, cpu, event, *src_curr_runnable_sum,
-				p->ravg.curr_window);
+				(u64)p->ravg.curr_window);
 			walt_task_dump(p);
 			SCHED_BUG_ON(1);
 		}
@@ -3246,7 +3246,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 		if (*src_prev_runnable_sum < p->ravg.prev_window) {
 			printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_prs=%llu is lesser than task_contrib=%llu",
 				p->pid, cpu, event, *src_prev_runnable_sum,
-				p->ravg.prev_window);
+				(u64)p->ravg.prev_window);
 			walt_task_dump(p);
 			SCHED_BUG_ON(1);
 		}
@@ -3257,7 +3257,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 				printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_nt_crs=%llu is lesser than task_contrib=%llu",
 					p->pid, cpu, event,
 					*src_nt_curr_runnable_sum,
-					p->ravg.curr_window);
+					(u64)p->ravg.curr_window);
 				walt_task_dump(p);
 				SCHED_BUG_ON(1);
 			}
@@ -3267,7 +3267,7 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
 				printk_deferred("WALT-BUG pid=%u CPU=%d event=%d src_nt_prs=%llu is lesser than task_contrib=%llu",
 					p->pid, cpu, event,
 					*src_nt_prev_runnable_sum,
-					p->ravg.prev_window);
+					(u64)p->ravg.prev_window);
 				walt_task_dump(p);
 				SCHED_BUG_ON(1);
 			}
@@ -3456,7 +3456,7 @@ void walt_irq_work(struct irq_work *irq_work)
 		if ((sched_ravg_window != new_sched_ravg_window) &&
 		    (wc < this_rq()->window_start + new_sched_ravg_window)) {
 			sched_ravg_window_change_time = sched_ktime_clock();
-			printk_deferred("ALERT: changing window size from %u to %u at %lu\n",
+			printk_deferred("ALERT: changing window size from %u to %u at %llu\n",
 					sched_ravg_window,
 					new_sched_ravg_window,
 					sched_ravg_window_change_time);

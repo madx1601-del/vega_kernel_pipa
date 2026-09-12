@@ -1983,6 +1983,9 @@ static int __set_cpus_allowed_ptr(struct task_struct *p,
 	struct rq_flags rf;
 	struct rq *rq;
 	int ret = 0;
+#ifdef CONFIG_SCHED_WALT
+	cpumask_t allowed_mask;
+#endif
 	rq = task_rq_lock(p, &rf);
 	update_rq_clock(rq);
 
@@ -6212,6 +6215,10 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 	cpumask_var_t cpus_allowed, new_mask;
 	struct task_struct *p;
 	int retval = 0;
+#ifdef CONFIG_SCHED_WALT
+	int dest_cpu;
+	cpumask_t allowed_mask;
+#endif
 	rcu_read_lock();
 
 	p = find_process_by_pid(pid);

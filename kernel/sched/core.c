@@ -958,6 +958,9 @@ unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id)
 {
 	struct uclamp_se uc_eff;
 
+	if (unlikely(!p))
+		return clamp_id == UCLAMP_MIN ? 0 : SCHED_CAPACITY_SCALE;
+
 	/* Task currently refcounted: use back-annotated (effective) value */
 	if (p->uclamp[clamp_id].active)
 		return (unsigned long)p->uclamp[clamp_id].value;
@@ -1510,11 +1513,17 @@ unsigned int uclamp_task(struct task_struct *p)
 
 bool uclamp_boosted(struct task_struct *p)
 {
+	if (unlikely(!p))
+		return false;
+
 	return uclamp_eff_value(p, UCLAMP_MIN) > 0;
 }
 
 bool uclamp_latency_sensitive(struct task_struct *p)
 {
+	if (unlikely(!p))
+		return false;
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	struct task_group *tg = task_group(p);
 
@@ -8318,8 +8327,8 @@ static u64 cpu_uclamp_ls_read_u64(struct cgroup_subsys_state *css,
 #ifdef CONFIG_UCLAMP_ASSIST
 struct uclamp_param {
 	char *name;
-	char uclamp_min[3];
-	char uclamp_max[3];
+	char uclamp_min[16];
+	char uclamp_max[16];
 	u64  uclamp_latency_sensitive;
 };
 
@@ -8349,8 +8358,8 @@ static void uclamp_set(struct cgroup_subsys_state *css)
 			cpu_uclamp_ls_write_u64(css, NULL,
 						tgt.uclamp_latency_sensitive);
 
-			pr_info("uclamp_assist: setting values for %s: uclamp_min=%s uclamp_max=%s uclamp_latency_sensitive=%d\n",
-				tgt.name, tgt.uclamp_min, tgt.uclamp_max,tgt.uclamp_latency_sensitive);
+			pr_info("uclamp_assist: setting values for %s: uclamp_min=%s uclamp_max=%s uclamp_latency_sensitive=%u\n",
+				tgt.name, tgt.uclamp_min, tgt.uclamp_max, (unsigned int)tgt.uclamp_latency_sensitive);
 			return;
 		}
 	}

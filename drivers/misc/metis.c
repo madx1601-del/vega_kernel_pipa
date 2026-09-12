@@ -1201,8 +1201,8 @@ static int metis_apply_task_uclamp_values(struct task_struct *p,
 #ifdef CONFIG_UCLAMP_TASK
 	struct sched_attr attr;
 
-	if (!p)
-		return -EINVAL;
+	if (!p || (p->flags & PF_EXITING))
+		return -ESRCH;
 
 	/* Range validation: -2=unmodified, -1=reset, 0..1024=value */
 	if ((clamp_min < -2 || clamp_min > (int)SCHED_CAPACITY_SCALE))
@@ -1238,17 +1238,29 @@ static int metis_apply_task_uclamp_values(struct task_struct *p,
 
 	return sched_setattr_nocheck(p, &attr);
 #else
-	return 0;
+	return -EOPNOTSUPP;
 #endif
 }
 
 static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
 {
-	if (boost_level > 0)
-		return metis_apply_task_uclamp_values(p,
-						      SCHED_CAPACITY_SCALE, -2);
-	else
+#ifdef CONFIG_UCLAMP_TASK
+	if (!p || (p->flags & PF_EXITING))
+		return -ESRCH;
+
+	if (boost_level > 0) {
+		int target_min = SCHED_CAPACITY_SCALE;
+
+		if (p->uclamp_req[UCLAMP_MAX].value < target_min)
+			target_min = p->uclamp_req[UCLAMP_MAX].value;
+
+		return metis_apply_task_uclamp_values(p, target_min, -2);
+	} else {
 		return metis_apply_task_uclamp_values(p, -1, -2);
+	}
+#else
+	return 0;
+#endif
 }
 
 static void metis_task_boost_entry_free(struct kref *kref)

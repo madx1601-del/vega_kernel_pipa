@@ -500,6 +500,8 @@ static int metis_set_task_affinity(pid_t tid, const struct cpumask *mask)
 }
 
 static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd);
+static int metis_apply_task_uclamp_values(struct task_struct *p, int clamp_min, int clamp_max);
+static int metis_apply_task_uclamp(struct task_struct *p, int boost_level);
 
 static inline int metis_task_boost(pid_t tid, int duration_ms)
 {
@@ -796,6 +798,86 @@ static const struct kernel_param_ops metis_param_boost_task_ops = {
 };
 module_param_cb(boost_task, &metis_param_boost_task_ops, NULL, 0664);
 MODULE_PARM_DESC(boost_task, "Trigger task boost for TID");
+
+static int metis_uclamp_query_tid;
+
+static int metis_param_uclamp_task_set(const char *val, const struct kernel_param *kp)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	int tid = 0, u_min = -1, u_max = -1;
+	int num_args;
+	struct task_struct *task;
+	int ret = 0;
+
+	num_args = sscanf(val, "%d %d %d", &tid, &u_min, &u_max);
+	if (num_args < 1)
+		return -EINVAL;
+
+	if (tid <= 0)
+		return -EINVAL;
+
+	metis_uclamp_query_tid = tid;
+
+	if (num_args > 1) {
+		rcu_read_lock();
+		task = find_task_by_vpid(tid);
+		if (!task) {
+			rcu_read_unlock();
+			return -ESRCH;
+		}
+		get_task_struct(task);
+		rcu_read_unlock();
+
+		ret = metis_apply_task_uclamp_values(task, u_min, u_max);
+		put_task_struct(task);
+	}
+
+	return ret;
+#else
+	return -ENOSYS;
+#endif
+}
+
+static int metis_param_uclamp_task_get(char *buffer, const struct kernel_param *kp)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	struct task_struct *task;
+	int tid = metis_uclamp_query_tid;
+	unsigned int req_min = 0, req_max = 1024;
+	unsigned int eff_min = 0, eff_max = 1024;
+
+	if (tid <= 0)
+		tid = current->pid;
+
+	rcu_read_lock();
+	task = find_task_by_vpid(tid);
+	if (task) {
+		get_task_struct(task);
+		rcu_read_unlock();
+
+		req_min = task->uclamp_req[UCLAMP_MIN].value;
+		req_max = task->uclamp_req[UCLAMP_MAX].value;
+		eff_min = task->uclamp[UCLAMP_MIN].value;
+		eff_max = task->uclamp[UCLAMP_MAX].value;
+		put_task_struct(task);
+
+		return scnprintf(buffer, PAGE_SIZE, "tid=%d req_min=%u req_max=%u eff_min=%u eff_max=%u\n",
+				 tid, req_min, req_max, eff_min, eff_max);
+	}
+	rcu_read_unlock();
+
+	return scnprintf(buffer, PAGE_SIZE, "tid=%d not found\n", tid);
+#else
+	return scnprintf(buffer, PAGE_SIZE, "CONFIG_UCLAMP_TASK disabled\n");
+#endif
+}
+
+static const struct kernel_param_ops metis_param_uclamp_task_ops = {
+	.set = metis_param_uclamp_task_set,
+	.get = metis_param_uclamp_task_get,
+};
+module_param_cb(uclamp_task, &metis_param_uclamp_task_ops, NULL, 0664);
+MODULE_PARM_DESC(uclamp_task, "Set or inspect task uclamp (TID [min] [max])");
 
 /* Auxiliary module parameters referenced by init scripts & services */
 static int minor_window_app;
@@ -1105,30 +1187,49 @@ static int metis_cluster_boost_end(
 /*
  * Scheduler uclamp task boost application
  */
-static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
+static int metis_apply_task_uclamp_values(struct task_struct *p, int clamp_min, int clamp_max)
 {
 #ifdef CONFIG_UCLAMP_TASK
 	struct sched_attr attr;
-#endif
 
 	if (!p)
 		return -EINVAL;
 
-#ifdef CONFIG_UCLAMP_TASK
+	/* Range validation: -1 <= min <= 1024, -1 <= max <= 1024 */
+	if ((clamp_min < -1 || clamp_min > (int)SCHED_CAPACITY_SCALE) && clamp_min != -1)
+		return -ERANGE;
+	if ((clamp_max < -1 || clamp_max > (int)SCHED_CAPACITY_SCALE) && clamp_max != -1)
+		return -ERANGE;
+	if (clamp_min >= 0 && clamp_max >= 0 && clamp_min > clamp_max)
+		return -EINVAL;
+
 	memset(&attr, 0, sizeof(attr));
 	attr.size = sizeof(struct sched_attr);
 	attr.sched_policy = -1; /* Preserve current scheduling policy */
-	attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN;
+	attr.sched_flags = SCHED_FLAG_KEEP_ALL;
 
-	if (boost_level > 0)
-		attr.sched_util_min = SCHED_CAPACITY_SCALE; /* 1024 max */
-	else
-		attr.sched_util_min = -1; /* Reset clamp to default */
+	if (clamp_min >= 0 || clamp_min == -1) {
+		attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN;
+		attr.sched_util_min = clamp_min;
+	}
+
+	if (clamp_max >= 0 || clamp_max == -1) {
+		attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MAX;
+		attr.sched_util_max = clamp_max;
+	}
 
 	return sched_setattr_nocheck(p, &attr);
 #else
 	return 0;
 #endif
+}
+
+static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
+{
+	if (boost_level > 0)
+		return metis_apply_task_uclamp_values(p, SCHED_CAPACITY_SCALE, -1);
+	else
+		return metis_apply_task_uclamp_values(p, -1, -1);
 }
 
 static void metis_task_boost_entry_free(struct kref *kref)
@@ -2271,6 +2372,83 @@ static ssize_t boost_task_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(boost_task);
 
+static ssize_t uclamp_task_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	struct task_struct *task;
+	int tid = metis_uclamp_query_tid;
+	unsigned int req_min = 0, req_max = 1024;
+	unsigned int eff_min = 0, eff_max = 1024;
+
+	if (tid <= 0)
+		tid = current->pid;
+
+	rcu_read_lock();
+	task = find_task_by_vpid(tid);
+	if (task) {
+		get_task_struct(task);
+		rcu_read_unlock();
+
+		req_min = task->uclamp_req[UCLAMP_MIN].value;
+		req_max = task->uclamp_req[UCLAMP_MAX].value;
+		eff_min = task->uclamp[UCLAMP_MIN].value;
+		eff_max = task->uclamp[UCLAMP_MAX].value;
+		put_task_struct(task);
+
+		return scnprintf(buf, PAGE_SIZE, "tid=%d req_min=%u req_max=%u eff_min=%u eff_max=%u\n",
+				 tid, req_min, req_max, eff_min, eff_max);
+	}
+	rcu_read_unlock();
+
+	return scnprintf(buf, PAGE_SIZE, "tid=%d not found\n", tid);
+#else
+	return scnprintf(buf, PAGE_SIZE, "CONFIG_UCLAMP_TASK disabled\n");
+#endif
+}
+
+static ssize_t uclamp_task_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	int tid = 0, u_min = -1, u_max = -1;
+	int num_args;
+	struct task_struct *task;
+	int ret = 0;
+
+	num_args = sscanf(buf, "%d %d %d", &tid, &u_min, &u_max);
+	if (num_args < 1)
+		return -EINVAL;
+
+	if (tid <= 0)
+		return -EINVAL;
+
+	metis_uclamp_query_tid = tid;
+
+	if (num_args > 1) {
+		rcu_read_lock();
+		task = find_task_by_vpid(tid);
+		if (!task) {
+			rcu_read_unlock();
+			return -ESRCH;
+		}
+		get_task_struct(task);
+		rcu_read_unlock();
+
+		ret = metis_apply_task_uclamp_values(task, u_min, u_max);
+		put_task_struct(task);
+		if (ret)
+			return ret;
+	}
+
+	return count;
+#else
+	return -ENOSYS;
+#endif
+}
+static DEVICE_ATTR_RW(uclamp_task);
+
 static ssize_t metis_sf_tgid_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
@@ -2420,6 +2598,7 @@ static struct attribute *metis_attrs[] = {
 	&dev_attr_async_binder_auth_denied.attr,
 	&dev_attr_mi_boost_duration.attr,
 	&dev_attr_boost_task.attr,
+	&dev_attr_uclamp_task.attr,
 	NULL,
 };
 

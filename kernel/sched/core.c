@@ -1466,13 +1466,20 @@ static void uclamp_fork(struct task_struct *p)
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
 
-	if (likely(!p->sched_reset_on_fork))
+	if (likely(!p->sched_reset_on_fork)) {
+		trace_sched_uclamp_fork(p, p->uclamp_req[UCLAMP_MIN].value,
+					p->uclamp_req[UCLAMP_MAX].value, false);
 		return;
+	}
 
 	for_each_clamp_id(clamp_id) {
 		uclamp_se_set(&p->uclamp_req[clamp_id],
 			      uclamp_none(clamp_id), false);
+		p->uclamp[clamp_id] = p->uclamp_req[clamp_id];
 	}
+
+	trace_sched_uclamp_fork(p, p->uclamp_req[UCLAMP_MIN].value,
+				p->uclamp_req[UCLAMP_MAX].value, true);
 }
 
 static void uclamp_post_fork(struct task_struct *p)
@@ -1483,11 +1490,18 @@ static void uclamp_post_fork(struct task_struct *p)
 #ifdef CONFIG_SMP
 unsigned int uclamp_task(struct task_struct *p)
 {
-	unsigned long util;
+	unsigned long raw_util, min_clamp, max_clamp, util;
 
-	util = task_util_est(p);
-	util = max(util, uclamp_eff_value(p, UCLAMP_MIN));
-	util = min(util, uclamp_eff_value(p, UCLAMP_MAX));
+	raw_util = task_util_est(p);
+	min_clamp = uclamp_eff_value(p, UCLAMP_MIN);
+	max_clamp = uclamp_eff_value(p, UCLAMP_MAX);
+
+	util = max(raw_util, min_clamp);
+	util = min(util, max_clamp);
+
+	trace_sched_uclamp_util(task_cpu(p), p->pid, raw_util,
+				min_clamp, max_clamp, util,
+				capacity_orig_of(task_cpu(p)), "uclamp_task");
 
 	return util;
 }
@@ -1566,36 +1580,19 @@ static void __setscheduler_uclamp(struct task_struct *p,
 static inline void uclamp_fork(struct task_struct *p) { }
 static inline void uclamp_post_fork(struct task_struct *p) { }
 
-long schedtune_task_margin(struct task_struct *task);
-
 #ifdef CONFIG_SMP
 unsigned int uclamp_task(struct task_struct *p)
 {
-	unsigned long util = task_util_est(p);
-#ifdef CONFIG_SCHED_TUNE
-	long margin = schedtune_task_margin(p);
-
-	trace_sched_boost_task(p, util, margin);
-
-	util += margin;
-#endif
-
-	return util;
+	return task_util_est(p);
 }
 
 bool uclamp_boosted(struct task_struct *p)
 {
-#ifdef CONFIG_SCHED_TUNE
-	return schedtune_task_boost(p) > 0;
-#endif
 	return false;
 }
 
 bool uclamp_latency_sensitive(struct task_struct *p)
 {
-#ifdef CONFIG_SCHED_TUNE
-	return schedtune_prefer_idle(p) != 0;
-#endif
 	return false;
 }
 #endif /* CONFIG_SMP */

@@ -1285,71 +1285,6 @@ TRACE_EVENT(core_ctl_notif_data,
 );
 
 /*
- * Tracepoint for schedtune_tasks_update
- */
-TRACE_EVENT(sched_tune_tasks_update,
-
-	TP_PROTO(struct task_struct *tsk, int cpu, int tasks, int idx,
-		int boost, int max_boost, u64 group_ts),
-
-	TP_ARGS(tsk, cpu, tasks, idx, boost, max_boost, group_ts),
-
-	TP_STRUCT__entry(
-		__array( char,  comm,   TASK_COMM_LEN   )
-		__field( pid_t,         pid             )
-		__field( int,           cpu             )
-		__field( int,           tasks           )
-		__field( int,           idx             )
-		__field( int,           boost           )
-		__field( int,           max_boost       )
-		__field( u64,		group_ts	)
-	),
-
-	TP_fast_assign(
-		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
-		__entry->pid            = tsk->pid;
-		__entry->cpu            = cpu;
-		__entry->tasks          = tasks;
-		__entry->idx            = idx;
-		__entry->boost          = boost;
-		__entry->max_boost      = max_boost;
-		__entry->group_ts	= group_ts;
-	),
-
-	TP_printk("pid=%d comm=%s "
-		"cpu=%d tasks=%d idx=%d boost=%d max_boost=%d timeout=%llu",
-		__entry->pid, __entry->comm,
-		__entry->cpu, __entry->tasks, __entry->idx,
-		__entry->boost, __entry->max_boost,
-		__entry->group_ts)
-);
-
-/*
- * Tracepoint for schedtune_boostgroup_update
- */
-TRACE_EVENT(sched_tune_boostgroup_update,
-
-	TP_PROTO(int cpu, int variation, int max_boost),
-
-	TP_ARGS(cpu, variation, max_boost),
-
-	TP_STRUCT__entry(
-		__field( int,   cpu		)
-		__field( int,   variation	)
-		__field( int,   max_boost	)
-	),
-
-	TP_fast_assign(
-		__entry->cpu            = cpu;
-		__entry->variation      = variation;
-		__entry->max_boost      = max_boost;
-	),
-
-	TP_printk("cpu=%d variation=%d max_boost=%d",
-		__entry->cpu, __entry->variation, __entry->max_boost)
-);
-
-/*
  * Tracepoint for accounting task boosted utilization
  */
 TRACE_EVENT(sched_boost_task,
@@ -1377,6 +1312,76 @@ TRACE_EVENT(sched_boost_task,
 		__entry->comm, __entry->pid,
 		__entry->util,
 		__entry->margin)
+);
+
+/*
+ * Tracepoint for uclamp initialization on fork
+ */
+TRACE_EVENT(sched_uclamp_fork,
+
+	TP_PROTO(struct task_struct *p, unsigned int util_min, unsigned int util_max, bool reset),
+
+	TP_ARGS(p, util_min, util_max, reset),
+
+	TP_STRUCT__entry(
+		__array( char,  comm,   TASK_COMM_LEN	)
+		__field( pid_t,         pid		)
+		__field( unsigned int,  util_min	)
+		__field( unsigned int,  util_max	)
+		__field( bool,          reset		)
+	),
+
+	TP_fast_assign(
+		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
+		__entry->pid      = p->pid;
+		__entry->util_min = util_min;
+		__entry->util_max = util_max;
+		__entry->reset    = reset;
+	),
+
+	TP_printk("comm=%s pid=%d util_min=%u util_max=%u reset=%d",
+		__entry->comm, __entry->pid,
+		__entry->util_min, __entry->util_max, __entry->reset)
+);
+
+/*
+ * Tracepoint for accounting clamped utilization at WALT/PELT boundary
+ */
+TRACE_EVENT(sched_uclamp_util,
+
+	TP_PROTO(int cpu, pid_t pid, unsigned long raw_util,
+		 unsigned long uclamp_min, unsigned long uclamp_max,
+		 unsigned long eff_util, unsigned long capacity,
+		 const char *path_id),
+
+	TP_ARGS(cpu, pid, raw_util, uclamp_min, uclamp_max, eff_util, capacity, path_id),
+
+	TP_STRUCT__entry(
+		__field( int,           cpu		)
+		__field( pid_t,         pid		)
+		__field( unsigned long, raw_util	)
+		__field( unsigned long, uclamp_min	)
+		__field( unsigned long, uclamp_max	)
+		__field( unsigned long, eff_util	)
+		__field( unsigned long, capacity	)
+		__string( path_id,      path_id		)
+	),
+
+	TP_fast_assign(
+		__entry->cpu        = cpu;
+		__entry->pid        = pid;
+		__entry->raw_util   = raw_util;
+		__entry->uclamp_min = uclamp_min;
+		__entry->uclamp_max = uclamp_max;
+		__entry->eff_util   = eff_util;
+		__entry->capacity   = capacity;
+		__assign_str(path_id, path_id);
+	),
+
+	TP_printk("cpu=%d pid=%d raw_util=%lu uclamp_min=%lu uclamp_max=%lu eff_util=%lu capacity=%lu path=%s",
+		__entry->cpu, __entry->pid,
+		__entry->raw_util, __entry->uclamp_min, __entry->uclamp_max,
+		__entry->eff_util, __entry->capacity, __get_str(path_id))
 );
 
 /*

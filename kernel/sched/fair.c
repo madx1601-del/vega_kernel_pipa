@@ -4524,7 +4524,15 @@ static inline unsigned long uclamp_task_util(struct task_struct *p,
 					     unsigned long uclamp_min,
 					     unsigned long uclamp_max)
 {
-	return clamp(task_util_est(p), uclamp_min, uclamp_max);
+	unsigned long raw_util = task_util_est(p);
+	unsigned long eff_min = min(uclamp_min, uclamp_max);
+	unsigned long clamped_util = min(max(raw_util, eff_min), uclamp_max);
+
+	trace_sched_uclamp_util(task_cpu(p), p->pid, raw_util,
+				eff_min, uclamp_max, clamped_util,
+				capacity_orig_of(task_cpu(p)), "task_util");
+
+	return clamped_util;
 }
 #else
 static inline unsigned long uclamp_task_util(struct task_struct *p,
@@ -4679,11 +4687,7 @@ static inline bool cpu_is_in_target_set(struct task_struct *p, int cpu)
 {
 	struct root_domain *rd = cpu_rq(cpu)->rd;
 	int first_cpu, next_usable_cpu;
-#ifdef CONFIG_SCHED_TUNE
-	if (schedtune_prefer_high_cap(p)) {
-#else
 	if (uclamp_boosted(p)) {
-#endif
 		first_cpu = rd->mid_cap_orig_cpu != -1 ? rd->mid_cap_orig_cpu :
 			    rd->max_cap_orig_cpu;
 
@@ -6551,7 +6555,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int h_nr_runnable = 1;
 	int task_new = !(flags & ENQUEUE_WAKEUP);
 	bool prefer_idle = sched_feat(EAS_PREFER_IDLE) ?
-				(schedtune_prefer_idle(p) > 0) : 0;
+				uclamp_latency_sensitive(p) : false;
 	u64 slice = 0;
 
 	/*
@@ -7023,95 +7027,6 @@ static int wake_affine(struct sched_domain *sd, struct task_struct *p,
 	return target;
 }
 
-#ifdef CONFIG_SCHED_TUNE
-struct reciprocal_value schedtune_spc_rdiv;
-
-static long
-schedtune_margin(unsigned long signal, long boost, long capacity)
-{
-	long long margin = 0;
-
-	/*
-	 * Signal proportional compensation (SPC)
-	 *
-	 * The Boost (B) value is used to compute a Margin (M) which is
-	 * proportional to the complement of the original Signal (S):
-	 *   M = B * (capacity - S)
-	 * The obtained M could be used by the caller to "boost" S.
-	 */
-	if (boost >= 0) {
-		if (capacity > signal) {
-			margin  = capacity - signal;
-			margin *= boost;
-		}
-	} else
-		margin = -signal * boost;
-
-	margin  = reciprocal_divide(margin, schedtune_spc_rdiv);
-
-	if (boost < 0)
-		margin *= -1;
-	return margin;
-}
-
-inline long
-schedtune_cpu_margin_with(unsigned long util, int cpu, struct task_struct *p)
-{
-	int boost = schedtune_cpu_boost_with(cpu, p);
-	long margin;
-
-	if (boost == 0)
-		margin = 0;
-	else
-		margin = schedtune_margin(util, boost, capacity_orig_of(cpu));
-
-	trace_sched_boost_cpu(cpu, util, margin);
-
-	return margin;
-}
-
-long schedtune_task_margin(struct task_struct *task)
-{
-	int boost = schedtune_task_boost(task);
-	unsigned long util;
-	long margin;
-
-	if (boost == 0)
-		return 0;
-
-	util = task_util_est(task);
-	margin = schedtune_margin(util, boost, SCHED_CAPACITY_SCALE);
-
-	return margin;
-}
-
-#ifdef CONFIG_SCHED_WALT
-unsigned long
-stune_util(int cpu, unsigned long other_util,
-		 struct sched_walt_cpu_load *walt_load)
-{
-	unsigned long util = min_t(unsigned long, SCHED_CAPACITY_SCALE,
-				   cpu_util_freq_walt(cpu, walt_load) + other_util);
-	long margin = schedtune_cpu_margin_with(util, cpu, NULL);
-
-	trace_sched_boost_cpu(cpu, util, margin);
-
-	if (sched_feat(SCHEDTUNE_BOOST_UTIL))
-		return util + margin;
-	else
-		return util;
-}
-#endif
-
-#else /* CONFIG_SCHED_TUNE */
-
-inline long
-schedtune_cpu_margin_with(unsigned long util, int cpu, struct task_struct *p)
-{
-	return 0;
-}
-
-#endif /* CONFIG_SCHED_TUNE */
 
 static struct sched_group *
 find_idlest_group(struct sched_domain *sd, struct task_struct *p, int this_cpu);
@@ -7728,12 +7643,7 @@ static int get_start_cpu(struct task_struct *p, bool sync_boost)
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int start_cpu = rd->min_cap_orig_cpu;
 	int task_boost = per_task_boost(p);
-#ifdef CONFIG_SCHED_TUNE
-	bool boosted = (schedtune_prefer_high_cap(p) &&
-				    p->prio <= DEFAULT_PRIO) ||
-#else
 	bool boosted = uclamp_boosted(p) ||
-#endif
 			task_boost_policy(p) == SCHED_BOOST_ON_BIG ||
 			task_boost == TASK_BOOST_ON_MID;
 	bool task_skip_min = task_skip_min_cpu(p);
@@ -8005,7 +7915,7 @@ static void find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 				 * Skip searching for active CPU for tasks have
 				 * prefer_high_cap.
 				 */
-				if (schedtune_prefer_high_cap(p))
+				if (prefer_high_cap)
 					continue;
 				/*
 				 * Case A.2: Target ACTIVE CPU
@@ -8159,7 +8069,7 @@ static void find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 
 		/*
 		 * if we are in prefer_idle and have found an idle cpu,
-		 * break from searching more groups based on the stune.boost and
+		 * break from searching more groups based on the uclamp boost and
 		 * group cpu capacity. For !prefer_idle && prefer_high_cap case,
 		 * don't iterate lower capacity CPUs unless the task can't be
 		 * accommodated in the higher capacity CPUs.
@@ -8208,11 +8118,7 @@ static void find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 	if (target_cpu != -1 && !idle_cpu(target_cpu) &&
 			best_idle_cpu != -1) {
 		curr_tsk = READ_ONCE(cpu_rq(target_cpu)->curr);
-#ifdef CONFIG_SCHED_TUNE
-		if (curr_tsk && schedtune_prefer_high_cap(curr_tsk))
-#else
 		if (curr_tsk && uclamp_boosted(curr_tsk))
-#endif
 			target_cpu = best_idle_cpu;
 	}
 
@@ -8370,6 +8276,22 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 #ifdef CONFIG_SCHED_WALT
 			cpu_util = cpu_util_next_walt(cpu, p, dst_cpu);
 			sum_util += cpu_util;
+
+			/*
+			 * In WALT, also apply uclamp effective clamping so that
+			 * Energy-Aware Scheduling placement accounts for uclamp_min/max!
+			 */
+			if (uclamp_is_used()) {
+				unsigned long uc_min = uclamp_eff_value(p, UCLAMP_MIN);
+				unsigned long uc_max = uclamp_eff_value(p, UCLAMP_MAX);
+				unsigned long raw_cpu_util = cpu_util;
+
+				cpu_util = min(max(cpu_util, min(uc_min, uc_max)), uc_max);
+
+				trace_sched_uclamp_util(cpu, p->pid, raw_cpu_util,
+							uc_min, uc_max, cpu_util,
+							cpu_cap, "walt_energy");
+			}
 #else
 			unsigned int util_cfs;
 
@@ -8415,11 +8337,7 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
 	int highest_spare_cap_cpu = prev_cpu, best_idle_cpu = -1;
 	unsigned long spare_cap, max_spare_cap, util, cpu_cap;
 	bool prefer_idle = uclamp_latency_sensitive(p);
-#ifdef CONFIG_SCHED_TUNE
-	bool prefer_high_cap = schedtune_prefer_high_cap(p);
-#else
 	bool prefer_high_cap = uclamp_boosted(p);
-#endif
 	unsigned long target_cap = prefer_high_cap ? 0 : ULONG_MAX;
 	unsigned long highest_spare_cap = 0;
 	unsigned int min_exit_lat = UINT_MAX;
@@ -8586,11 +8504,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	int delta = 0;
 	int task_boost = per_task_boost(p);
 	int boosted = (uclamp_boosted(p) > 0) || (task_boost > 0);
-#ifdef CONFIG_SCHED_TUNE
-	bool prefer_high_cap = schedtune_prefer_high_cap(p);
-#else
 	bool prefer_high_cap = boosted;
-#endif
 	int start_cpu = get_start_cpu(p, sync_boost);
 
 #ifdef CONFIG_SCHED_WALT

@@ -9601,9 +9601,15 @@ static inline int migrate_degrades_locality(struct task_struct *p,
 #endif
 
 #ifdef CONFIG_SCHED_WALT
+extern int force_forbidden_walt_lb;
 static inline bool can_migrate_boosted_task(struct task_struct *p,
 			int src_cpu, int dst_cpu)
 {
+	if ((per_task_boost(p) >= TASK_BOOST_ON_MAX ||
+	     (force_forbidden_walt_lb && per_task_boost(p) > TASK_BOOST_NONE)) &&
+		(capacity_orig_of(dst_cpu) < capacity_orig_of(src_cpu)))
+		return false;
+
 	if (per_task_boost(p) == TASK_BOOST_STRICT_MAX &&
 		task_in_related_thread_group(p) &&
 		(capacity_orig_of(dst_cpu) < capacity_orig_of(src_cpu)))

@@ -126,6 +126,9 @@ u64 sched_ravg_window_change_time;
  */
 static __read_mostly unsigned int walt_cpu_util_freq_divisor;
 
+int force_forbidden_walt_lb = 1;
+EXPORT_SYMBOL_GPL(force_forbidden_walt_lb);
+
 /* Initial task load. Newly created tasks are assigned this load. */
 unsigned int __read_mostly sched_init_task_load_windows;
 unsigned int __read_mostly sched_init_task_load_windows_scaled;
@@ -2173,6 +2176,49 @@ void init_new_task_load(struct task_struct *p)
 }
 
 /*
+ * walt_boost_task_demand - inflate task's WALT demand to full window capacity
+ * @p: target task pointer
+ *
+ * Instantly raises task demand and demand_scaled to maximum (1024),
+ * triggering immediate schedutil frequency boost without waiting for
+ * multiple WALT history windows to accumulate load.
+ */
+void walt_boost_task_demand(struct task_struct *p)
+{
+	struct rq *rq;
+	struct rq_flags rf;
+	u32 new_demand, new_demand_scaled;
+	int i;
+
+	if (!p)
+		return;
+
+	rq = task_rq_lock(p, &rf);
+	new_demand = sched_ravg_window;
+	new_demand_scaled = scale_demand(new_demand);
+
+	if (task_on_rq_queued(p) && (!task_has_dl_policy(p) ||
+				!p->dl.dl_throttled) &&
+				p->sched_class->fixup_walt_sched_stats) {
+		p->sched_class->fixup_walt_sched_stats(rq, p,
+				p->ravg.demand_scaled,
+				new_demand_scaled);
+	}
+
+	p->ravg.demand = new_demand;
+	p->ravg.demand_scaled = new_demand_scaled;
+	p->ravg.coloc_demand = new_demand;
+	p->ravg.pred_demand = new_demand;
+	p->ravg.pred_demand_scaled = new_demand_scaled;
+	for (i = 0; i < RAVG_HIST_SIZE_MAX; ++i)
+		p->ravg.sum_history[i] = new_demand;
+
+	task_rq_unlock(rq, p, &rf);
+}
+EXPORT_SYMBOL_GPL(walt_boost_task_demand);
+
+
+/*
  * kfree() may wakeup kswapd. So this function should NOT be called
  * with any CPU's rq->lock acquired.
  */
@@ -3008,6 +3054,7 @@ int sched_set_group_id(struct task_struct *p, unsigned int group_id)
 
 	return __sched_set_group_id(p, group_id);
 }
+EXPORT_SYMBOL_GPL(sched_set_group_id);
 
 unsigned int sched_get_group_id(struct task_struct *p)
 {
@@ -3021,6 +3068,7 @@ unsigned int sched_get_group_id(struct task_struct *p)
 
 	return group_id;
 }
+EXPORT_SYMBOL_GPL(sched_get_group_id);
 
 #if defined(CONFIG_SCHED_TUNE)
 /*

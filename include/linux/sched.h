@@ -258,6 +258,7 @@ extern void io_schedule_finish(int token);
 extern long io_schedule_timeout(long timeout);
 extern void io_schedule(void);
 extern int set_task_boost(int boost, u64 period);
+extern int sched_set_task_boost(struct task_struct *p, int boost, u64 period);
 
 /**
  * struct prev_cputime - snapshot of system and user cputime
@@ -584,6 +585,7 @@ extern void sched_update_cpu_freq_min_max(const cpumask_t *cpus, u32 fmin,
 extern int sched_set_boost(int enable);
 extern void free_task_load_ptrs(struct task_struct *p);
 extern void sched_set_refresh_rate(enum fps fps);
+extern void walt_boost_task_demand(struct task_struct *p);
 
 #define RAVG_HIST_SIZE_MAX 5
 #define NUM_BUSY_BUCKETS 10
@@ -655,6 +657,7 @@ static inline void sched_update_cpu_freq_min_max(const cpumask_t *cpus,
 					u32 fmin, u32 fmax) { }
 
 static inline void sched_set_refresh_rate(enum fps fps) { }
+static inline void walt_boost_task_demand(struct task_struct *p) { }
 #endif /* CONFIG_SCHED_WALT */
 
 struct sched_rt_entity {

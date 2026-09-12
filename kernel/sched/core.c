@@ -8989,23 +8989,44 @@ const u32 sched_prio_to_wmult[40] = {
 #undef CREATE_TRACE_POINTS
 #ifdef CONFIG_SCHED_WALT
 /*
+ * sched_set_task_boost - apply or clear task boost steering on arbitrary task
+ * @p: target task pointer
+ * @boost: boost level (TASK_BOOST_NONE, TASK_BOOST_ON_MID, TASK_BOOST_ON_MAX, TASK_BOOST_STRICT_MAX)
+ * @period: boost duration in milliseconds (0 to clear)
+ */
+int sched_set_task_boost(struct task_struct *p, int boost, u64 period)
+{
+	unsigned long flags;
+
+	if (!p)
+		return -EINVAL;
+
+	if (boost < TASK_BOOST_NONE || boost >= TASK_BOOST_END)
+		return -EINVAL;
+
+	raw_spin_lock_irqsave(&p->pi_lock, flags);
+	if (boost) {
+		p->boost = boost;
+		p->boost_period = (u64)period * 1000 * 1000;
+		p->boost_expires = sched_clock() + p->boost_period;
+	} else {
+		p->boost = 0;
+		p->boost_expires = 0;
+		p->boost_period = 0;
+	}
+	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sched_set_task_boost);
+
+/*
  *@boost:should be 0,1,2.
  *@period:boost time based on ms units.
  */
 int set_task_boost(int boost, u64 period)
 {
-	if (boost < TASK_BOOST_NONE || boost >= TASK_BOOST_END)
-		return -EINVAL;
-	if (boost) {
-		current->boost = boost;
-		current->boost_period = (u64)period * 1000 * 1000;
-		current->boost_expires = sched_clock() + current->boost_period;
-	} else {
-		current->boost = 0;
-		current->boost_expires = 0;
-		current->boost_period = 0;
-	}
-	return 0;
+	return sched_set_task_boost(current, boost, period);
 }
 EXPORT_SYMBOL_GPL(set_task_boost);
 

@@ -450,23 +450,12 @@ static bool metis_task_authorized(struct task_struct *task, unsigned int cmd)
 
 static int metis_prioritize_launcher_thread(struct task_struct *task)
 {
-	const struct cpumask *target_mask;
-
 	if (!task || (task->flags & PF_EXITING))
 		return -ESRCH;
 
-	/*
-	 * Prioritize launcher thread to Prime-core (CPU 7, Cortex-A77 @ up to 3.20 GHz).
-	 * If Prime core is not online, fallback to Cortex-A77 Gold cores (CPUs 4-6).
-	 */
-	if (cpu_online(7) && !cpumask_empty(&metis_prime_mask))
-		target_mask = &metis_prime_mask;
-	else if (!cpumask_empty(&metis_gold_mask))
-		target_mask = &metis_gold_mask;
-	else
-		target_mask = cpu_possible_mask;
-
-	return set_cpus_allowed_ptr(task, target_mask);
+	/* Steer launcher thread to Prime-core (CPU 7) via scheduler-native TASK_BOOST_ON_MAX */
+	walt_boost_task_demand(task);
+	return sched_set_task_boost(task, TASK_BOOST_ON_MAX, 2000);
 }
 
 /*
@@ -826,7 +815,7 @@ module_param_named(cold_start_app_tgid, cold_start_app_tgid, int, 0664);
 static int force_cluster_sched_enable;
 module_param_named(force_cluster_sched_enable, force_cluster_sched_enable, int, 0664);
 
-static int force_forbidden_walt_lb = 1;
+extern int force_forbidden_walt_lb;
 module_param_named(force_forbidden_walt_lb, force_forbidden_walt_lb, int, 0664);
 
 static int force_viptask_select_rq;
@@ -1191,8 +1180,7 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	if (task) {
 		if (!(task->flags & PF_EXITING)) {
 			metis_apply_task_uclamp(task, 0);
-			if (is_prime_boosted || is_cluster_pinned)
-				set_cpus_allowed_ptr(task, cpu_possible_mask);
+			sched_set_task_boost(task, TASK_BOOST_NONE, 0);
 		}
 		put_task_struct(task);
 	}
@@ -1200,8 +1188,7 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	if (caller_task) {
 		if (!(caller_task->flags & PF_EXITING)) {
 			metis_apply_task_uclamp(caller_task, 0);
-			if (is_prime_boosted)
-				set_cpus_allowed_ptr(caller_task, cpu_possible_mask);
+			sched_set_task_boost(caller_task, TASK_BOOST_NONE, 0);
 		}
 		put_task_struct(caller_task);
 	}
@@ -1328,21 +1315,19 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 			if (cancel_work_sync(&to_free->work))
 				kref_put(&to_free->kref, metis_task_boost_entry_free);
 			metis_apply_task_uclamp(task, 0);
+			sched_set_task_boost(task, TASK_BOOST_NONE, 0);
 			if (to_free->is_prime_boosted) {
-				set_cpus_allowed_ptr(task, cpu_possible_mask);
 				if (to_free->caller_task && !(to_free->caller_task->flags & PF_EXITING)) {
 					metis_apply_task_uclamp(to_free->caller_task, 0);
-					set_cpus_allowed_ptr(to_free->caller_task, cpu_possible_mask);
+					sched_set_task_boost(to_free->caller_task, TASK_BOOST_NONE, 0);
 				} else if (task != current && !(current->flags & PF_EXITING) &&
 					 metis_is_task_miui_home(current)) {
 					metis_apply_task_uclamp(current, 0);
-					set_cpus_allowed_ptr(current, cpu_possible_mask);
+					sched_set_task_boost(current, TASK_BOOST_NONE, 0);
 				}
 
 				if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 0)
 					metis_cluster_update_policy(METIS_CLUSTER_PRIME);
-			} else if (to_free->is_cluster_pinned) {
-				set_cpus_allowed_ptr(task, cpu_possible_mask);
 			}
 
 			if (to_free->is_gold_boosted) {
@@ -1353,13 +1338,11 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 			kref_put(&to_free->kref, metis_task_boost_entry_free);
 		} else {
 			metis_apply_task_uclamp(task, 0);
-			if (cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK || render_prefer_cluster) {
-				set_cpus_allowed_ptr(task, cpu_possible_mask);
-				if (task != current && !(current->flags & PF_EXITING) &&
-				    metis_is_task_miui_home(current)) {
-					metis_apply_task_uclamp(current, 0);
-					set_cpus_allowed_ptr(current, cpu_possible_mask);
-				}
+			sched_set_task_boost(task, TASK_BOOST_NONE, 0);
+			if (task != current && !(current->flags & PF_EXITING) &&
+			    metis_is_task_miui_home(current)) {
+				metis_apply_task_uclamp(current, 0);
+				sched_set_task_boost(current, TASK_BOOST_NONE, 0);
 			}
 		}
 
@@ -1376,21 +1359,28 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 		}
 	}
 
-	/* Prioritize launcher threads on Prime-core Cortex-A77 and apply uclamp */
+	/* Steer task via scheduler-native TASK_BOOST and inflate WALT demand */
 	if (should_prime_boost) {
+		sched_set_task_boost(task, TASK_BOOST_ON_MAX, duration_ms);
+		walt_boost_task_demand(task);
 		if (metis_is_task_miui_home(current)) {
-			metis_prioritize_launcher_thread(current);
+			sched_set_task_boost(current, TASK_BOOST_ON_MAX, duration_ms);
+			walt_boost_task_demand(current);
 			if (current != task)
 				metis_apply_task_uclamp(current, 1);
 		}
-		if (task && metis_is_task_miui_home(task) && task != current)
-			metis_prioritize_launcher_thread(task);
-	} else if (should_cluster_pin && task && !(task->flags & PF_EXITING)) {
-		cpumask_t allowed_perf_mask;
+		if (task && metis_is_task_miui_home(task) && task != current) {
+			sched_set_task_boost(task, TASK_BOOST_ON_MAX, duration_ms);
+			walt_boost_task_demand(task);
+		}
+	} else {
+		int boost_level = TASK_BOOST_ON_MID;
 
-		cpumask_or(&perf_mask, &metis_gold_mask, &metis_prime_mask);
-		if (cpumask_and(&allowed_perf_mask, &perf_mask, cpu_online_mask))
-			set_cpus_allowed_ptr(task, &allowed_perf_mask);
+		if (cmd == METIS_CMD_FRAME_BOOST_TOKEN || cmd == METIS_IOC_MI_FRAME_VSYNC_TOUCH)
+			boost_level = TASK_BOOST_STRICT_MAX;
+
+		sched_set_task_boost(task, boost_level, duration_ms);
+		walt_boost_task_demand(task);
 	}
 
 	mutex_lock(&metis_task_boost_mutex);
@@ -1515,14 +1505,16 @@ static int metis_handle_migroup(unsigned int cmd,
 	mutex_lock(&metis_migroup_mutex);
 
 	switch (cmd) {
-	case METIS_IOC_MIGROUP_CREATE_LATENCY_GRP:
+	case METIS_IOC_MIGROUP_CREATE_LATENCY_GRP: {
+		struct task_struct *t;
+
 		/* If group exists for this UID/TID, update in-place */
 		list_for_each_entry(grp, &metis_latency_groups, node) {
 			if (grp->uid_or_tid == args->arg1) {
 				grp->op_type = args->op_type;
 				grp->latency_level = args->arg2;
 				grp->flags = args->arg3;
-				goto migroup_unlock;
+				goto migroup_apply_rtg;
 			}
 			count++;
 		}
@@ -1540,9 +1532,26 @@ static int metis_handle_migroup(unsigned int cmd,
 		grp->latency_level = args->arg2;
 		grp->flags = args->arg3;
 		list_add_tail(&grp->node, &metis_latency_groups);
-		break;
 
-	case METIS_IOC_MIGROUP_DESTROY_LATENCY_GRP:
+migroup_apply_rtg:
+		if (args->arg1 > 0) {
+			rcu_read_lock();
+			t = find_task_by_vpid(args->arg1);
+			if (t)
+				get_task_struct(t);
+			rcu_read_unlock();
+			if (t) {
+				sched_set_group_id(t, 2);
+				walt_boost_task_demand(t);
+				put_task_struct(t);
+			}
+		}
+		break;
+	}
+
+	case METIS_IOC_MIGROUP_DESTROY_LATENCY_GRP: {
+		struct task_struct *t;
+
 		/* Destroy group matching target UID / TID */
 		list_for_each_entry_safe(grp, tmp,
 					 &metis_latency_groups, node) {
@@ -1552,7 +1561,19 @@ static int metis_handle_migroup(unsigned int cmd,
 				break;
 			}
 		}
+		if (args->arg1 > 0) {
+			rcu_read_lock();
+			t = find_task_by_vpid(args->arg1);
+			if (t)
+				get_task_struct(t);
+			rcu_read_unlock();
+			if (t) {
+				sched_set_group_id(t, 0);
+				put_task_struct(t);
+			}
+		}
 		break;
+	}
 
 	case METIS_IOC_MIGROUP_CHANGE_LATENCY_GRP:
 	case METIS_IOC_MIGROUP_APP_STATUS_CHANGE:
@@ -1828,6 +1849,7 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 
 	case METIS_IOC_MI_FRAME_FPS_CHANGE: {
 		struct metis_frame_fps_args fps_args;
+		enum fps target_fps = FPS60;
 
 		if (!argp)
 			return -EINVAL;
@@ -1838,6 +1860,21 @@ static long metis_unlocked_ioctl(struct file *filp, unsigned int cmd,
 			spin_lock(&metis_fps_lock);
 			metis_current_fps = fps_args.fps;
 			spin_unlock(&metis_fps_lock);
+
+			if (fps_args.fps >= 144)
+				target_fps = FPS144;
+			else if (fps_args.fps >= 120)
+				target_fps = FPS120;
+			else if (fps_args.fps >= 90)
+				target_fps = FPS90;
+			else if (fps_args.fps >= 60)
+				target_fps = FPS60;
+			else if (fps_args.fps >= 48)
+				target_fps = FPS48;
+			else if (fps_args.fps >= 30)
+				target_fps = FPS30;
+
+			sched_set_refresh_rate(target_fps);
 		}
 		return 0;
 	}

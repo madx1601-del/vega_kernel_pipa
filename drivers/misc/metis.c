@@ -815,7 +815,11 @@ module_param_named(cold_start_app_tgid, cold_start_app_tgid, int, 0664);
 static int force_cluster_sched_enable;
 module_param_named(force_cluster_sched_enable, force_cluster_sched_enable, int, 0664);
 
+#ifdef CONFIG_SCHED_WALT
 extern int force_forbidden_walt_lb;
+#else
+static int force_forbidden_walt_lb = 1;
+#endif
 module_param_named(force_forbidden_walt_lb, force_forbidden_walt_lb, int, 0664);
 
 static int force_viptask_select_rq;
@@ -1103,12 +1107,14 @@ static int metis_cluster_boost_end(
  */
 static int metis_apply_task_uclamp(struct task_struct *p, int boost_level)
 {
+#ifdef CONFIG_UCLAMP_TASK
+	struct sched_attr attr;
+#endif
+
 	if (!p)
 		return -EINVAL;
 
 #ifdef CONFIG_UCLAMP_TASK
-	struct sched_attr attr;
-
 	memset(&attr, 0, sizeof(attr));
 	attr.size = sizeof(struct sched_attr);
 	attr.sched_policy = -1; /* Preserve current scheduling policy */
@@ -1231,7 +1237,6 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 	bool should_prime_boost = false;
 	bool should_gold_freq_boost = false;
 	bool should_cluster_pin = false;
-	cpumask_t perf_mask;
 	int ret = 0;
 
 	if (tid < 0)

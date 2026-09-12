@@ -257,8 +257,13 @@ extern int __must_check io_schedule_prepare(void);
 extern void io_schedule_finish(int token);
 extern long io_schedule_timeout(long timeout);
 extern void io_schedule(void);
+#ifdef CONFIG_SCHED_WALT
 extern int set_task_boost(int boost, u64 period);
 extern int sched_set_task_boost(struct task_struct *p, int boost, u64 period);
+#else
+static inline int set_task_boost(int boost, u64 period) { return 0; }
+static inline int sched_set_task_boost(struct task_struct *p, int boost, u64 period) { return 0; }
+#endif
 
 /**
  * struct prev_cputime - snapshot of system and user cputime
@@ -658,6 +663,8 @@ static inline void sched_update_cpu_freq_min_max(const cpumask_t *cpus,
 
 static inline void sched_set_refresh_rate(enum fps fps) { }
 static inline void walt_boost_task_demand(struct task_struct *p) { }
+static inline int sched_set_group_id(struct task_struct *p, unsigned int group_id) { return 0; }
+static inline unsigned int sched_get_group_id(struct task_struct *p) { return 0; }
 #endif /* CONFIG_SCHED_WALT */
 
 struct sched_rt_entity {

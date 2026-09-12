@@ -315,6 +315,92 @@ static bool metis_is_destination_service(struct task_struct *task)
 	return false;
 }
 
+static bool metis_is_async_binder_authorized(struct task_struct *task, unsigned int cmd)
+{
+	kuid_t caller_euid = current_euid();
+	kuid_t caller_uid = current_uid();
+	kuid_t dest_euid;
+	kuid_t dest_uid;
+	uid_t caller_raw_uid;
+	bool caller_home;
+	bool dest_service;
+	bool dest_home;
+
+	if (!task)
+		return false;
+
+	dest_euid = task_euid(task);
+	dest_uid = task_uid(task);
+	caller_raw_uid = from_kuid(&init_user_ns, caller_euid);
+
+	/*
+	 * 1. Intra-UID linking for non-system applications (UID >= 10000):
+	 * Permit intra-UID linking for non-system apps only when uid_eq(caller, dest)
+	 * and the verified UID is >= AID_APP_START (10000).
+	 * Both real and effective UIDs must match to prevent privilege escalations.
+	 */
+	if (caller_raw_uid >= AID_APP_START &&
+	    uid_eq(caller_euid, dest_euid) &&
+	    uid_eq(caller_uid, dest_uid)) {
+		atomic_inc(&metis_async_binder_auth_success);
+		pr_info_ratelimited("metis: authorized intra-app async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+				    current->group_leader ? current->group_leader->comm : current->comm,
+				    task_tgid_vnr(current),
+				    caller_raw_uid,
+				    task->group_leader ? task->group_leader->comm : task->comm,
+				    task->pid,
+				    from_kuid(&init_user_ns, dest_euid),
+				    cmd);
+		return true;
+	}
+
+	/*
+	 * 2. Whitelisted cross-boundary path for Xiaomi system launcher (com.miui.home):
+	 * com.miui.home establishing links to system_server or SurfaceFlinger,
+	 * or between system services and launcher.
+	 */
+	caller_home = metis_caller_is_miui_home();
+	dest_service = metis_is_destination_service(task);
+	dest_home = metis_is_task_miui_home(task);
+
+	if (caller_home && (dest_service || dest_home)) {
+		atomic_inc(&metis_async_binder_auth_success);
+		pr_info_ratelimited("metis: authorized async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+				    current->group_leader ? current->group_leader->comm : current->comm,
+				    task_tgid_vnr(current),
+				    caller_raw_uid,
+				    task->group_leader ? task->group_leader->comm : task->comm,
+				    task->pid,
+				    from_kuid(&init_user_ns, dest_euid),
+				    cmd);
+		return true;
+	}
+
+	if (metis_is_destination_service(current) && dest_home) {
+		atomic_inc(&metis_async_binder_auth_success);
+		pr_info_ratelimited("metis: authorized service-to-launcher link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+				    current->group_leader ? current->group_leader->comm : current->comm,
+				    task_tgid_vnr(current),
+				    caller_raw_uid,
+				    task->group_leader ? task->group_leader->comm : task->comm,
+				    task->pid,
+				    from_kuid(&init_user_ns, dest_euid),
+				    cmd);
+		return true;
+	}
+
+	atomic_inc(&metis_async_binder_auth_denied);
+	pr_warn_ratelimited("metis: denied async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
+			    current->group_leader ? current->group_leader->comm : current->comm,
+			    task_tgid_vnr(current),
+			    caller_raw_uid,
+			    task->group_leader ? task->group_leader->comm : task->comm,
+			    task->pid,
+			    from_kuid(&init_user_ns, dest_euid),
+			    cmd);
+	return false;
+}
+
 static bool metis_task_authorized(struct task_struct *task, unsigned int cmd)
 {
 	kuid_t uid = current_euid();
@@ -322,61 +408,9 @@ static bool metis_task_authorized(struct task_struct *task, unsigned int cmd)
 	if (metis_is_authorized())
 		return true;
 
-	/*
-	 * Whitelisted authorization path for Xiaomi system launcher (com.miui.home):
-	 * Narrowly scoped to METIS_CMD_REQ_ASYNC_BINDER_LINK (10) and
-	 * METIS_CMD_RELEASE_ASYNC_BINDER_LINK (11).
-	 *
-	 * Architectural Rationale:
-	 * com.miui.home must establish asynchronous Binder links targeting system_server
-	 * (UID 1000) or SurfaceFlinger (display-compositor coordination) to preserve
-	 * launcher gesture fluidity and maintain stable 144 Hz display refresh behavior.
-	 */
 	if (cmd == METIS_CMD_REQ_ASYNC_BINDER_LINK ||
-	    cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK) {
-		bool caller_home = metis_caller_is_miui_home();
-		bool dest_service = metis_is_destination_service(task);
-		bool dest_home = metis_is_task_miui_home(task);
-
-		/* Validate requesting package identity and destination service */
-		if (caller_home && (dest_service || dest_home)) {
-			atomic_inc(&metis_async_binder_auth_success);
-			pr_info_ratelimited("metis: authorized async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
-					    current->group_leader ? current->group_leader->comm : current->comm,
-					    task_tgid_vnr(current),
-					    from_kuid(&init_user_ns, uid),
-					    task ? (task->group_leader ? task->group_leader->comm : task->comm) : "self",
-					    task ? task->pid : -1,
-					    task ? from_kuid(&init_user_ns, task_uid(task)) : from_kuid(&init_user_ns, uid),
-					    cmd);
-			return true;
-		}
-
-		/* Validate service evaluating link targeting com.miui.home across boundaries */
-		if (metis_is_destination_service(current) && dest_home) {
-			atomic_inc(&metis_async_binder_auth_success);
-			pr_info_ratelimited("metis: authorized service-to-launcher link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
-					    current->group_leader ? current->group_leader->comm : current->comm,
-					    task_tgid_vnr(current),
-					    from_kuid(&init_user_ns, uid),
-					    task ? (task->group_leader ? task->group_leader->comm : task->comm) : "self",
-					    task ? task->pid : -1,
-					    task ? from_kuid(&init_user_ns, task_uid(task)) : 0,
-					    cmd);
-			return true;
-		}
-
-		atomic_inc(&metis_async_binder_auth_denied);
-		pr_warn_ratelimited("metis: denied async binder link: caller='%s' (tgid=%d, uid=%u) -> dest='%s' (pid=%d, uid=%u) cmd=%u\n",
-				    current->group_leader ? current->group_leader->comm : current->comm,
-				    task_tgid_vnr(current),
-				    from_kuid(&init_user_ns, uid),
-				    task ? (task->group_leader ? task->group_leader->comm : task->comm) : "unknown",
-				    task ? task->pid : -1,
-				    task ? from_kuid(&init_user_ns, task_uid(task)) : 0,
-				    cmd);
-		return false;
-	}
+	    cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK)
+		return metis_is_async_binder_authorized(task, cmd);
 
 	/*
 	 * Unrelated Metis commands:
@@ -768,7 +802,7 @@ module_param_named(cold_start_app_tgid, cold_start_app_tgid, int, 0664);
 static int force_cluster_sched_enable;
 module_param_named(force_cluster_sched_enable, force_cluster_sched_enable, int, 0664);
 
-static int force_forbidden_walt_lb;
+static int force_forbidden_walt_lb = 1;
 module_param_named(force_forbidden_walt_lb, force_forbidden_walt_lb, int, 0664);
 
 static int force_viptask_select_rq;
@@ -777,10 +811,10 @@ module_param_named(force_viptask_select_rq, force_viptask_select_rq, int, 0664);
 static int ip_prefer_cluster;
 module_param_named(ip_prefer_cluster, ip_prefer_cluster, int, 0664);
 
-static int metis_schlat_enable;
+static int metis_schlat_enable = 1;
 module_param_named(metis_schlat_enable, metis_schlat_enable, int, 0664);
 
-static int metis_schlat_monitor;
+static int metis_schlat_monitor = 1;
 module_param_named(metis_schlat_monitor, metis_schlat_monitor, int, 0664);
 
 static int metis_wakeup_enable;
@@ -792,13 +826,13 @@ module_param_named(metis_wakeup_task, metis_wakeup_task, int, 0664);
 static int mi_lock_blocked_pid;
 module_param_named(mi_lock_blocked_pid, mi_lock_blocked_pid, int, 0664);
 
-static int mi_viptask_balance;
+static int mi_viptask_balance = 1;
 module_param_named(mi_viptask_balance, mi_viptask_balance, int, 0664);
 
 static int protect_cs;
 module_param_named(protect_cs, protect_cs, int, 0664);
 
-static int render_prefer_cluster;
+static int render_prefer_cluster = 1;
 module_param_named(render_prefer_cluster, render_prefer_cluster, int, 0664);
 
 static int rt_binder_client;
@@ -810,7 +844,7 @@ module_param_named(speed_touch_enable, speed_touch_enable, int, 0664);
 static int stask_prefer_cluster;
 module_param_named(stask_prefer_cluster, stask_prefer_cluster, int, 0664);
 
-static int vip_prefer_freq;
+static int vip_prefer_freq = 1;
 module_param_named(vip_prefer_freq, vip_prefer_freq, int, 0664);
 
 /*
@@ -871,6 +905,8 @@ struct metis_task_boost_entry {
 	ktime_t expiry;
 	bool active;
 	bool is_prime_boosted;
+	bool is_gold_boosted;
+	bool is_cluster_pinned;
 };
 
 static LIST_HEAD(metis_task_boost_list);
@@ -1095,6 +1131,8 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	struct task_struct *task = NULL;
 	struct task_struct *caller_task = NULL;
 	bool is_prime_boosted = false;
+	bool is_gold_boosted = false;
+	bool is_cluster_pinned = false;
 
 	mutex_lock(&metis_task_boost_mutex);
 	if (!entry->active) {
@@ -1111,6 +1149,8 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	/* Genuinely expired */
 	entry->active = false;
 	is_prime_boosted = entry->is_prime_boosted;
+	is_gold_boosted = entry->is_gold_boosted;
+	is_cluster_pinned = entry->is_cluster_pinned;
 	list_del_init(&entry->node);
 	atomic_dec(&metis_active_boosted_tasks);
 	task = entry->task;
@@ -1124,7 +1164,7 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	if (task) {
 		if (!(task->flags & PF_EXITING)) {
 			metis_apply_task_uclamp(task, 0);
-			if (is_prime_boosted)
+			if (is_prime_boosted || is_cluster_pinned)
 				set_cpus_allowed_ptr(task, cpu_possible_mask);
 		}
 		put_task_struct(task);
@@ -1142,6 +1182,11 @@ static void metis_task_unboost_work_fn(struct work_struct *work)
 	if (is_prime_boosted) {
 		if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 0)
 			metis_cluster_update_policy(METIS_CLUSTER_PRIME);
+	}
+
+	if (is_gold_boosted) {
+		if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_GOLD].refcount) == 0)
+			metis_cluster_update_policy(METIS_CLUSTER_GOLD);
 	}
 
 	kref_put(&entry->kref, metis_task_boost_entry_free);
@@ -1170,6 +1215,9 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 	struct metis_task_boost_entry *entry = NULL, *pos;
 	struct task_struct *task;
 	bool should_prime_boost = false;
+	bool should_gold_freq_boost = false;
+	bool should_cluster_pin = false;
+	cpumask_t perf_mask;
 	int ret = 0;
 
 	if (tid < 0)
@@ -1215,6 +1263,11 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 			should_prime_boost = true;
 	}
 
+	if (render_prefer_cluster && !should_prime_boost)
+		should_cluster_pin = true;
+	if (vip_prefer_freq && !should_prime_boost)
+		should_gold_freq_boost = true;
+
 	if (duration_ms == 0) {
 		/* Cancel / unboost request */
 		struct metis_task_boost_entry *to_free = NULL;
@@ -1255,11 +1308,19 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 
 				if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 0)
 					metis_cluster_update_policy(METIS_CLUSTER_PRIME);
+			} else if (to_free->is_cluster_pinned) {
+				set_cpus_allowed_ptr(task, cpu_possible_mask);
 			}
+
+			if (to_free->is_gold_boosted) {
+				if (atomic_dec_if_positive(&metis_clusters[METIS_CLUSTER_GOLD].refcount) == 0)
+					metis_cluster_update_policy(METIS_CLUSTER_GOLD);
+			}
+
 			kref_put(&to_free->kref, metis_task_boost_entry_free);
 		} else {
 			metis_apply_task_uclamp(task, 0);
-			if (cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK) {
+			if (cmd == METIS_CMD_RELEASE_ASYNC_BINDER_LINK || render_prefer_cluster) {
 				set_cpus_allowed_ptr(task, cpu_possible_mask);
 				if (task != current && !(current->flags & PF_EXITING) &&
 				    metis_is_task_miui_home(current)) {
@@ -1289,6 +1350,10 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 		}
 		if (task && metis_is_task_miui_home(task) && task != current)
 			metis_prioritize_launcher_thread(task);
+	} else if (should_cluster_pin && task && !(task->flags & PF_EXITING)) {
+		cpumask_or(&perf_mask, &metis_gold_mask, &metis_prime_mask);
+		if (!cpumask_empty(&perf_mask) && cpumask_intersects(&perf_mask, cpu_online_mask))
+			set_cpus_allowed_ptr(task, &perf_mask);
 	}
 
 	mutex_lock(&metis_task_boost_mutex);
@@ -1314,7 +1379,15 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 				get_task_struct(current);
 				entry->caller_task = current;
 			}
+		} else if (should_gold_freq_boost) {
+			if (!entry->is_gold_boosted) {
+				entry->is_gold_boosted = true;
+				if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_GOLD].refcount) == 1)
+					metis_cluster_update_policy(METIS_CLUSTER_GOLD);
+			}
 		}
+		if (should_cluster_pin)
+			entry->is_cluster_pinned = true;
 		hrtimer_start(&entry->timer, ms_to_ktime(duration_ms),
 			      HRTIMER_MODE_REL);
 		mutex_unlock(&metis_task_boost_mutex);
@@ -1334,6 +1407,8 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 			}
 			if (metis_is_task_miui_home(task) && task != current)
 				set_cpus_allowed_ptr(task, cpu_possible_mask);
+		} else if (should_cluster_pin) {
+			set_cpus_allowed_ptr(task, cpu_possible_mask);
 		}
 		mutex_unlock(&metis_task_boost_mutex);
 		put_task_struct(task);
@@ -1353,7 +1428,13 @@ static int metis_task_boost_cmd(pid_t tid, int duration_ms, unsigned int cmd)
 	if (should_prime_boost) {
 		if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_PRIME].refcount) == 1)
 			metis_cluster_update_policy(METIS_CLUSTER_PRIME);
+	} else if (should_gold_freq_boost) {
+		entry->is_gold_boosted = true;
+		if (atomic_inc_return(&metis_clusters[METIS_CLUSTER_GOLD].refcount) == 1)
+			metis_cluster_update_policy(METIS_CLUSTER_GOLD);
 	}
+	if (should_cluster_pin)
+		entry->is_cluster_pinned = true;
 	entry->expiry = ktime_add_ms(ktime_get(), duration_ms);
 	kref_init(&entry->kref);
 	INIT_LIST_HEAD(&entry->node);
@@ -2538,14 +2619,14 @@ static void __exit metis_exit(void)
 		if (t_entry->task) {
 			if (!(t_entry->task->flags & PF_EXITING)) {
 				metis_apply_task_uclamp(t_entry->task, 0);
-				if (t_entry->is_prime_boosted)
+				if (t_entry->is_prime_boosted || t_entry->is_cluster_pinned)
 					set_cpus_allowed_ptr(t_entry->task, cpu_possible_mask);
 			}
 		}
 		if (t_entry->caller_task) {
 			if (!(t_entry->caller_task->flags & PF_EXITING)) {
 				metis_apply_task_uclamp(t_entry->caller_task, 0);
-				if (t_entry->is_prime_boosted)
+				if (t_entry->is_prime_boosted || t_entry->is_cluster_pinned)
 					set_cpus_allowed_ptr(t_entry->caller_task, cpu_possible_mask);
 			}
 		}

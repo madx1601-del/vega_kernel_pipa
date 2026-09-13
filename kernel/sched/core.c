@@ -1629,7 +1629,9 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	uclamp_rq_inc(rq, p, flags);
 
 	p->sched_class->enqueue_task(rq, p, flags);
-
+#ifdef CONFIG_SCHED_WALT
+	walt_update_last_enqueue(p);
+#endif
 }
 
 /*
@@ -1637,6 +1639,8 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
  */
 inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 {
+	bool ret;
+
 	if (!(flags & DEQUEUE_NOCLOCK))
 		update_rq_clock(rq);
 
@@ -1651,7 +1655,14 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 */
 	uclamp_rq_dec(rq, p);
 
-	return p->sched_class->dequeue_task(rq, p, flags);
+	ret = p->sched_class->dequeue_task(rq, p, flags);
+#ifdef CONFIG_SCHED_WALT
+	if (p == rq->ed_task)
+		early_detection_notify(rq, sched_ktime_clock());
+	if (flags & DEQUEUE_SLEEP)
+		clear_ed_task(p, rq);
+#endif
+	return ret;
 }
 
 void activate_task(struct rq *rq, struct task_struct *p, int flags)
@@ -2124,6 +2135,9 @@ void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 		p->se.nr_migrations++;
 		rseq_migrate(p);
 		perf_event_task_migrate(p);
+#ifdef CONFIG_SCHED_WALT
+		fixup_busy_time(p, new_cpu);
+#endif
 	}
 
 	__set_task_cpu(p, new_cpu);
@@ -3155,6 +3169,8 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 */
 	smp_cond_load_acquire(&p->on_cpu, !VAL);
 
+	walt_try_to_wake_up(p);
+
 	cpu = select_task_rq(p, p->wake_cpu, &wake_flags);
 	if (task_cpu(p) != cpu) {
 		if (p->in_iowait) {
@@ -3453,6 +3469,9 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
 	unsigned long flags;
 
+#ifdef CONFIG_SCHED_WALT
+	init_new_task_load(p);
+#endif
 	__sched_fork(clone_flags, p);
 	/*
 	 * We mark the process as NEW here. This guarantees that
@@ -3587,6 +3606,9 @@ void wake_up_new_task(struct task_struct *p)
 	update_rq_clock(rq);
 	post_init_entity_util_avg(p);
 
+#ifdef CONFIG_SCHED_WALT
+	mark_task_starting(p);
+#endif
 	activate_task(rq, p, ENQUEUE_NOCLOCK);
 	trace_sched_wakeup_new(p);
 	check_preempt_curr(rq, p, wake_flags);
@@ -7379,6 +7401,9 @@ int sched_cpu_starting(unsigned int cpu)
 {
 	sched_rq_cpu_starting(cpu);
 	sched_tick_start(cpu);
+#ifdef CONFIG_SCHED_WALT
+	clear_walt_request(cpu);
+#endif
 	return 0;
 }
 
@@ -7401,6 +7426,9 @@ int sched_cpu_dying(unsigned int cpu)
 	BUG_ON(rq->nr_running != 1);
 	rq_unlock_irqrestore(rq, &rf);
 
+#ifdef CONFIG_SCHED_WALT
+	clear_walt_request(cpu);
+#endif
 
 	calc_load_migrate(rq);
 	update_max_interval();
@@ -7482,6 +7510,10 @@ void __init sched_init(void)
 	int i;
 
 	wait_bit_init();
+
+#ifdef CONFIG_SCHED_WALT
+	init_clusters();
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	alloc_size += 2 * nr_cpu_ids * sizeof(void **);
@@ -7596,6 +7628,7 @@ void __init sched_init(void)
 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
 #ifdef CONFIG_SCHED_WALT
 		rq->push_task = NULL;
+		walt_sched_init_rq(rq);
 #endif
 
 		INIT_LIST_HEAD(&rq->cfs_tasks);
@@ -7613,6 +7646,10 @@ void __init sched_init(void)
 		atomic_set(&rq->nr_iowait, 0);
 	}
 
+#ifdef CONFIG_SCHED_WALT
+	BUG_ON(alloc_related_thread_groups());
+#endif
+
 	set_load_weight(&init_task, false);
 	init_task.se.slice = sysctl_sched_base_slice,
 
@@ -7629,6 +7666,9 @@ void __init sched_init(void)
 	 * when this runqueue becomes "idle".
 	 */
 	init_idle(current, smp_processor_id());
+#ifdef CONFIG_SCHED_WALT
+	init_new_task_load(current);
+#endif
 
 	calc_load_update = jiffies + LOAD_FREQ;
 

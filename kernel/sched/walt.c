@@ -2201,7 +2201,7 @@ void walt_boost_task_demand(struct task_struct *p)
 				!p->dl.dl_throttled) &&
 				p->sched_class->fixup_walt_sched_stats) {
 		p->sched_class->fixup_walt_sched_stats(rq, p,
-				p->ravg.demand_scaled,
+				new_demand_scaled,
 				new_demand_scaled);
 	}
 

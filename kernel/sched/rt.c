@@ -1413,9 +1413,6 @@ enqueue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 		rt_se->timeout = 0;
 
 	enqueue_rt_entity(rt_se, flags);
-#ifdef CONFIG_SCHED_WALT
-	walt_inc_cumulative_runnable_avg(rq, p);
-#endif
 
 	if (!task_current(rq, p) && p->nr_cpus_allowed > 1 &&
 	    !should_honor_rt_sync(rq, p, sync))
@@ -1428,9 +1425,6 @@ static bool dequeue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 
 	update_curr_rt(rq);
 	dequeue_rt_entity(rt_se, flags);
-#ifdef CONFIG_SCHED_WALT
-	walt_dec_cumulative_runnable_avg(rq, p);
-#endif
 
 	dequeue_pushable_task(rq, p);
 

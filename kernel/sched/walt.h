@@ -84,7 +84,8 @@ dec_nr_big_task(struct walt_sched_stats *stats, struct task_struct *p)
 	if (p->misfit)
 		stats->nr_big_tasks--;
 
-	BUG_ON(stats->nr_big_tasks < 0);
+	if (WARN_ON_ONCE(stats->nr_big_tasks < 0))
+		stats->nr_big_tasks = 0;
 }
 
 static inline void
@@ -96,7 +97,8 @@ walt_adjust_nr_big_tasks(struct rq *rq, int delta, bool inc)
 	sched_update_nr_prod(cpu_of(rq), 0, true);
 	rq->walt_stats.nr_big_tasks += inc ? delta : -delta;
 
-	BUG_ON(rq->walt_stats.nr_big_tasks < 0);
+	if (WARN_ON_ONCE(rq->walt_stats.nr_big_tasks < 0))
+		rq->walt_stats.nr_big_tasks = 0;
 }
 
 static inline void
@@ -108,10 +110,12 @@ fixup_cumulative_runnable_avg(struct walt_sched_stats *stats,
 		return;
 
 	stats->cumulative_runnable_avg_scaled += demand_scaled_delta;
-	BUG_ON((s64)stats->cumulative_runnable_avg_scaled < 0);
+	if (WARN_ON_ONCE((s64)stats->cumulative_runnable_avg_scaled < 0))
+		stats->cumulative_runnable_avg_scaled = 0;
 
 	stats->pred_demands_sum_scaled += pred_demand_scaled_delta;
-	BUG_ON((s64)stats->pred_demands_sum_scaled < 0);
+	if (WARN_ON_ONCE((s64)stats->pred_demands_sum_scaled < 0))
+		stats->pred_demands_sum_scaled = 0;
 }
 
 static inline void

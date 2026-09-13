@@ -406,6 +406,9 @@ void put_task_stack(struct task_struct *tsk)
 
 void free_task(struct task_struct *tsk)
 {
+#ifdef CONFIG_SCHED_WALT
+	free_task_load_ptrs(tsk);
+#endif
 	cpufreq_task_times_exit(tsk);
 	scs_release(tsk);
 

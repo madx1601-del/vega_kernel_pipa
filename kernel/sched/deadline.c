@@ -1531,6 +1531,9 @@ static void enqueue_task_dl(struct rq *rq, struct task_struct *p, int flags)
 	}
 
 	enqueue_dl_entity(&p->dl, pi_se, flags);
+#ifdef CONFIG_SCHED_WALT
+	walt_inc_cumulative_runnable_avg(rq, p);
+#endif
 
 	if (!task_current(rq, p) && p->nr_cpus_allowed > 1)
 		enqueue_pushable_dl_task(rq, p);
@@ -1540,6 +1543,9 @@ static void __dequeue_task_dl(struct rq *rq, struct task_struct *p, int flags)
 {
 	dequeue_dl_entity(&p->dl);
 	dequeue_pushable_dl_task(rq, p);
+#ifdef CONFIG_SCHED_WALT
+	walt_dec_cumulative_runnable_avg(rq, p);
+#endif
 }
 
 static bool dequeue_task_dl(struct rq *rq, struct task_struct *p, int flags)

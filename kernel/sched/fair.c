@@ -6456,6 +6456,15 @@ bool cpu_overutilized(int cpu)
 	return !util_fits_cpu(cpu_util(cpu), 0, rq_util_max, cpu);
 }
 
+bool __cpu_overutilized(int cpu, int delta)
+{
+	unsigned long rq_util_max;
+
+	rq_util_max = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
+
+	return !util_fits_cpu(cpu_util(cpu) + delta, 0, rq_util_max, cpu);
+}
+
 #ifdef CONFIG_SCHED_WALT
 static bool sd_overutilized(struct sched_domain *sd)
 {

@@ -244,6 +244,10 @@ static void update_possible_siblings_masks(unsigned int cpuid)
 
 		if (cpuid_topo->package_id != cpu_topo->package_id)
 			continue;
+
+		if (arch_scale_cpu_capacity(cpuid) != arch_scale_cpu_capacity(cpu))
+			continue;
+
 		cpumask_set_cpu(cpuid, &cpu_topo->core_possible_sibling);
 		cpumask_set_cpu(cpu, &cpuid_topo->core_possible_sibling);
 	}

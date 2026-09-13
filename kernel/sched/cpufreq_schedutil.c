@@ -280,6 +280,12 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
 	unsigned long min, max, util = cpu_util_cfs(cpu_rq(sg_cpu->cpu));
+#ifdef CONFIG_SCHED_WALT
+	struct sched_walt_cpu_load walt_load = {0};
+	unsigned long walt_util = cpu_util_freq_walt(sg_cpu->cpu, &walt_load);
+
+	util = max(util, walt_util);
+#endif
 
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
 	util = max(util, boost);

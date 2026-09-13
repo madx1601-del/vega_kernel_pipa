@@ -8247,9 +8247,8 @@ cpu_util_next_walt(int cpu, struct task_struct *p, int dst_cpu)
 static long
 compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 {
-	unsigned int max_util, cpu_util, cpu_cap;
+	unsigned long max_util, cpu_util, cpu_cap;
 	unsigned long sum_util, energy = 0;
-	unsigned long min, max;
 	int cpu;
 
 	for (; pd; pd = pd->next) {
@@ -8312,6 +8311,7 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 			}
 #else
 			unsigned int util_cfs;
+			unsigned long min, max;
 
 			util_cfs = cpu_util_next(cpu, p, dst_cpu);
 
@@ -12052,7 +12052,7 @@ static int active_load_balance_cpu_stop(void *data)
 	int busiest_cpu = cpu_of(busiest_rq);
 	int target_cpu = busiest_rq->push_cpu;
 	struct rq *target_rq = cpu_rq(target_cpu);
-	struct sched_domain *sd;
+	struct sched_domain *sd = NULL;
 	struct task_struct *p = NULL;
 	struct rq_flags rf;
 #ifdef CONFIG_SCHED_WALT
@@ -12908,7 +12908,7 @@ static inline void nohz_newidle_balance(struct rq *this_rq) { }
 #endif /* CONFIG_NO_HZ_COMMON */
 
 #ifdef CONFIG_SCHED_WALT
-static bool silver_has_big_tasks(void)
+static bool __maybe_unused silver_has_big_tasks(void)
 {
 	int cpu;
 

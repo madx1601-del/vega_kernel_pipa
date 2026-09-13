@@ -1521,14 +1521,19 @@ bool uclamp_boosted(struct task_struct *p)
 
 bool uclamp_latency_sensitive(struct task_struct *p)
 {
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	struct task_group *tg;
+
 	if (unlikely(!p))
 		return false;
 
-#ifdef CONFIG_UCLAMP_TASK_GROUP
-	struct task_group *tg = task_group(p);
+	tg = task_group(p);
 
 	return tg ? (tg->latency_sensitive != 0) : false;
 #else
+	if (unlikely(!p))
+		return false;
+
 	return false;
 #endif
 }

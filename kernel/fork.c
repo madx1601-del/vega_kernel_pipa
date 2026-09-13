@@ -898,6 +898,10 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	tsk->splice_pipe = NULL;
 	tsk->task_frag.page = NULL;
 	tsk->wake_q.next = NULL;
+#ifdef CONFIG_SCHED_WALT
+	tsk->ravg.curr_window_cpu = NULL;
+	tsk->ravg.prev_window_cpu = NULL;
+#endif
 
 	account_kernel_stack(tsk, 1);
 

@@ -74,6 +74,9 @@ void devfreq_boost_kick(enum df_device device)
 {
 	struct df_boost_drv *d = &df_boost_drv_g;
 
+	if (unlikely(device >= DEVFREQ_MAX))
+		return;
+
 	__devfreq_boost_kick(&d->devices[device]);
 }
 
@@ -109,6 +112,9 @@ void devfreq_boost_kick_max(enum df_device device, unsigned int duration_ms)
 {
 	struct df_boost_drv *d = &df_boost_drv_g;
 
+	if (unlikely(device >= DEVFREQ_MAX))
+		return;
+
 	__devfreq_boost_kick_max(&d->devices[device], duration_ms);
 }
 
@@ -117,8 +123,12 @@ void devfreq_register_boost_device(enum df_device device, struct devfreq *df)
 	struct df_boost_drv *d = &df_boost_drv_g;
 	struct boost_dev *b;
 
-	df->is_boost_device = true;
+	if (WARN_ON(device >= DEVFREQ_MAX))
+		return;
+
 	b = &d->devices[device];
+	if (df)
+		df->is_boost_device = true;
 	WRITE_ONCE(b->df, df);
 }
 
@@ -142,10 +152,18 @@ static void devfreq_max_unboost(struct work_struct *work)
 
 static void devfreq_update_boosts(struct boost_dev *b, unsigned long state)
 {
-	struct devfreq *df = b->df;
+	struct devfreq *df = READ_ONCE(b->df);
 	unsigned long floor_freq;
 
+	if (!df)
+		return;
+
 	mutex_lock(&df->lock);
+	if (!df->profile || !df->profile->freq_table || df->profile->max_state <= 0) {
+		mutex_unlock(&df->lock);
+		return;
+	}
+
 	floor_freq = min(df->profile->freq_table[0],
 			 df->profile->freq_table[df->profile->max_state - 1]);
 	if (state & BIT(SCREEN_OFF)) {
@@ -153,7 +171,7 @@ static void devfreq_update_boosts(struct boost_dev *b, unsigned long state)
 		df->max_boost = false;
 	} else {
 		df->min_freq = state & BIT(INPUT_BOOST) ?
-			       min(b->boost_freq, df->max_freq) :
+			       clamp(b->boost_freq, floor_freq, df->max_freq) :
 			       floor_freq;
 		df->max_boost = state & BIT(MAX_BOOST);
 	}

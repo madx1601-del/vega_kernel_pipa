@@ -1502,7 +1502,7 @@ unsigned int uclamp_task(struct task_struct *p)
 
 	eff_min = min(min_clamp, max_clamp);
 	util = min(max(raw_util, eff_min), max_clamp);
-	util = min_t(unsigned long, util, capacity_orig_of(task_cpu(p)));
+	util = min_t(unsigned long, util, SCHED_CAPACITY_SCALE);
 
 	trace_sched_uclamp_util(task_cpu(p), p->pid, raw_util,
 				eff_min, max_clamp, util,
@@ -8403,7 +8403,7 @@ static void uclamp_set(struct cgroup_subsys_state *css)
 
 	static struct uclamp_param tgts[] = {
 		{"top-app",             "0", "max",  1},
-       		{"foreground",          "0",  "80",  0},
+       		{"foreground",          "0", "max",  0},
                 {"dex2oat",             "0",  "30",  0},
         	{"background",          "0",  "30",  0},
         	{"system-background",   "0",  "50",  0},

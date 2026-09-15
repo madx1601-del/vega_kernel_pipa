@@ -143,6 +143,5 @@ out/
 toolchain/
 toolchains/
 anykernel/
-AnyKernel3/
 error.log
-Kernel_*
+/Kernel_*.zip

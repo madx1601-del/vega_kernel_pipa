@@ -1225,6 +1225,8 @@ static int metis_apply_task_uclamp_values(struct task_struct *p,
 	attr.size = sizeof(struct sched_attr);
 	attr.sched_policy = -1; /* Preserve current scheduling policy */
 	attr.sched_flags = SCHED_FLAG_KEEP_ALL;
+	attr.sched_priority = p->rt_priority;
+	attr.sched_nice = PRIO_TO_NICE(p->static_prio);
 
 	if (clamp_min >= -1) {
 		attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN;

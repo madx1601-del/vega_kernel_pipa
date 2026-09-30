@@ -317,128 +317,86 @@ int gaea_select_cpu_override(struct task_struct *p, int prev_cpu, int target_cpu
 EXPORT_SYMBOL_GPL(gaea_select_cpu_override);
 
 /*
- * Sysfs Implementation under /sys/module/gaea/parameters/
+ * Sysfs Module Parameters under /sys/module/gaea/parameters/
  */
-static ssize_t mi_gaea_enable_show(struct kobject *kobj,
-				   struct kobj_attribute *attr, char *buf)
+static int mi_gaea_enable_param_set(const char *val, const struct kernel_param *kp)
 {
-	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(mi_gaea_enable));
+	int v, ret = kstrtoint(val, 10, &v);
+	if (ret)
+		return ret;
+	WRITE_ONCE(mi_gaea_enable, !!v);
+	return 0;
 }
 
-static ssize_t mi_gaea_enable_store(struct kobject *kobj,
-				    struct kobj_attribute *attr,
-				    const char *buf, size_t count)
+static int mi_gaea_enable_param_get(char *buffer, const struct kernel_param *kp)
 {
-	int val;
+	return scnprintf(buffer, PAGE_SIZE, "%d\n", READ_ONCE(mi_gaea_enable));
+}
 
-	if (kstrtoint(buf, 10, &val))
+static const struct kernel_param_ops mi_gaea_enable_ops = {
+	.set = mi_gaea_enable_param_set,
+	.get = mi_gaea_enable_param_get,
+};
+module_param_cb(mi_gaea_enable, &mi_gaea_enable_ops, NULL, 0664);
+MODULE_PARM_DESC(mi_gaea_enable, "Enable/disable GAEA adaptive energy scheduling");
+
+static int gaea_silver_clamp_param_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 10, &v);
+	if (ret)
+		return ret;
+	if (v > 320)
+		v = 320;
+	WRITE_ONCE(gaea_silver_clamp, v);
+	return 0;
+}
+
+static int gaea_silver_clamp_param_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", READ_ONCE(gaea_silver_clamp));
+}
+
+static const struct kernel_param_ops gaea_silver_clamp_ops = {
+	.set = gaea_silver_clamp_param_set,
+	.get = gaea_silver_clamp_param_get,
+};
+module_param_cb(gaea_silver_clamp, &gaea_silver_clamp_ops, NULL, 0664);
+MODULE_PARM_DESC(gaea_silver_clamp, "Max capacity clamp for background tasks on Silver cores");
+
+static int gaea_capacity_margin_param_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 10, &v);
+	if (ret)
+		return ret;
+	if (v < 1024 || v > 2048)
 		return -EINVAL;
-	WRITE_ONCE(mi_gaea_enable, !!val);
-	return count;
+	WRITE_ONCE(gaea_capacity_margin, v);
+	return 0;
 }
 
-static struct kobj_attribute mi_gaea_enable_attr =
-	__ATTR(mi_gaea_enable, 0664, mi_gaea_enable_show, mi_gaea_enable_store);
-
-static ssize_t gaea_silver_clamp_show(struct kobject *kobj,
-				      struct kobj_attribute *attr, char *buf)
+static int gaea_capacity_margin_param_get(char *buffer, const struct kernel_param *kp)
 {
-	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(gaea_silver_clamp));
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", READ_ONCE(gaea_capacity_margin));
 }
 
-static ssize_t gaea_silver_clamp_store(struct kobject *kobj,
-				       struct kobj_attribute *attr,
-				       const char *buf, size_t count)
+static const struct kernel_param_ops gaea_capacity_margin_ops = {
+	.set = gaea_capacity_margin_param_set,
+	.get = gaea_capacity_margin_param_get,
+};
+module_param_cb(gaea_capacity_margin, &gaea_capacity_margin_ops, NULL, 0664);
+MODULE_PARM_DESC(gaea_capacity_margin, "GAEA EAS capacity headroom margin (1024-2048, default 1280)");
+
+module_param(gaea_ui_vip_enable, int, 0664);
+MODULE_PARM_DESC(gaea_ui_vip_enable, "Protect UI threads from preemption by background tasks");
+
+module_param(gaea_isolate_bg, int, 0664);
+MODULE_PARM_DESC(gaea_isolate_bg, "Isolate background tasks to Silver cores with Gold spillover");
+
+static int gaea_stat_param_get(char *buffer, const struct kernel_param *kp)
 {
-	unsigned int val;
-
-	if (kstrtouint(buf, 10, &val))
-		return -EINVAL;
-
-	/*
-	 * Enforce strict ceiling: on SM8250, Silver max capacity is 412.
-	 * Clamping requires (val * 1.25) <= 412 => val <= 329.
-	 * Cap store at 320 to prevent task_fits_cpu breakage.
-	 */
-	if (val > 320)
-		val = 320;
-
-	WRITE_ONCE(gaea_silver_clamp, val);
-	return count;
-}
-
-static struct kobj_attribute gaea_silver_clamp_attr =
-	__ATTR(gaea_silver_clamp, 0664, gaea_silver_clamp_show, gaea_silver_clamp_store);
-
-static ssize_t gaea_capacity_margin_show(struct kobject *kobj,
-					 struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(gaea_capacity_margin));
-}
-
-static ssize_t gaea_capacity_margin_store(struct kobject *kobj,
-					  struct kobj_attribute *attr,
-					  const char *buf, size_t count)
-{
-	unsigned int val;
-
-	if (kstrtouint(buf, 10, &val))
-		return -EINVAL;
-	if (val < 1024 || val > 2048)
-		return -EINVAL;
-	WRITE_ONCE(gaea_capacity_margin, val);
-	return count;
-}
-
-static struct kobj_attribute gaea_capacity_margin_attr =
-	__ATTR(gaea_capacity_margin, 0664, gaea_capacity_margin_show, gaea_capacity_margin_store);
-
-static ssize_t gaea_ui_vip_enable_show(struct kobject *kobj,
-				       struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(gaea_ui_vip_enable));
-}
-
-static ssize_t gaea_ui_vip_enable_store(struct kobject *kobj,
-					struct kobj_attribute *attr,
-					const char *buf, size_t count)
-{
-	int val;
-
-	if (kstrtoint(buf, 10, &val))
-		return -EINVAL;
-	WRITE_ONCE(gaea_ui_vip_enable, !!val);
-	return count;
-}
-
-static struct kobj_attribute gaea_ui_vip_enable_attr =
-	__ATTR(gaea_ui_vip_enable, 0664, gaea_ui_vip_enable_show, gaea_ui_vip_enable_store);
-
-static ssize_t gaea_isolate_bg_show(struct kobject *kobj,
-				    struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(gaea_isolate_bg));
-}
-
-static ssize_t gaea_isolate_bg_store(struct kobject *kobj,
-				     struct kobj_attribute *attr,
-				     const char *buf, size_t count)
-{
-	int val;
-
-	if (kstrtoint(buf, 10, &val))
-		return -EINVAL;
-	WRITE_ONCE(gaea_isolate_bg, !!val);
-	return count;
-}
-
-static struct kobj_attribute gaea_isolate_bg_attr =
-	__ATTR(gaea_isolate_bg, 0664, gaea_isolate_bg_show, gaea_isolate_bg_store);
-
-static ssize_t gaea_stat_show(struct kobject *kobj,
-			      struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE,
+	return scnprintf(buffer, PAGE_SIZE,
 			 "version: %s\n"
 			 "active: %d\n"
 			 "silver_clamp: %u\n"
@@ -465,30 +423,14 @@ static ssize_t gaea_stat_show(struct kobject *kobj,
 			 (long long)atomic64_read(&gaea_lock_boost_skips));
 }
 
-static struct kobj_attribute gaea_stat_attr =
-	__ATTR_RO(gaea_stat);
-
-static struct attribute *gaea_attrs[] = {
-	&mi_gaea_enable_attr.attr,
-	&gaea_silver_clamp_attr.attr,
-	&gaea_capacity_margin_attr.attr,
-	&gaea_ui_vip_enable_attr.attr,
-	&gaea_isolate_bg_attr.attr,
-	&gaea_stat_attr.attr,
-	NULL,
+static const struct kernel_param_ops gaea_stat_ops = {
+	.get = gaea_stat_param_get,
 };
-
-static const struct attribute_group gaea_attr_group = {
-	.attrs = gaea_attrs,
-};
-
-static struct kobject *gaea_kobj;
-static struct kobject *gaea_params_kobj;
+module_param_cb(gaea_stat, &gaea_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(gaea_stat, "GAEA scheduler telemetry counters and status");
 
 static int __init gaea_init(void)
 {
-	int ret;
-
 	/* Setup CPU topology masks for SM8250 */
 	cpumask_clear(&gaea_silver_mask);
 	cpumask_set_cpu(0, &gaea_silver_mask);
@@ -502,36 +444,6 @@ static int __init gaea_init(void)
 	cpumask_set_cpu(6, &gaea_gold_mask);
 	cpumask_set_cpu(7, &gaea_gold_mask); /* Includes Prime CPU 7 */
 
-	/* Create /sys/module/gaea/parameters */
-	if (!module_kset) {
-		pr_err("gaea: module_kset not ready\n");
-		return -ENODEV;
-	}
-
-	gaea_kobj = kobject_create_and_add("gaea", &module_kset->kobj);
-	if (!gaea_kobj) {
-		pr_err("gaea: failed to create gaea kobject\n");
-		return -ENOMEM;
-	}
-
-	gaea_params_kobj = kobject_create_and_add("parameters", gaea_kobj);
-	if (!gaea_params_kobj) {
-		pr_err("gaea: failed to create parameters kobject\n");
-		kobject_put(gaea_kobj);
-		gaea_kobj = NULL;
-		return -ENOMEM;
-	}
-
-	ret = sysfs_create_group(gaea_params_kobj, &gaea_attr_group);
-	if (ret) {
-		pr_err("gaea: failed to create sysfs group: %d\n", ret);
-		kobject_put(gaea_params_kobj);
-		gaea_params_kobj = NULL;
-		kobject_put(gaea_kobj);
-		gaea_kobj = NULL;
-		return ret;
-	}
-
 	WRITE_ONCE(mi_gaea_enable, 1);
 
 	pr_info("gaea: Xiaomi GAEA Subsystem v%s initialized (clamp=%u, margin=%u)\n",
@@ -541,15 +453,7 @@ static int __init gaea_init(void)
 
 static void __exit gaea_exit(void)
 {
-	if (gaea_params_kobj) {
-		sysfs_remove_group(gaea_params_kobj, &gaea_attr_group);
-		kobject_put(gaea_params_kobj);
-		gaea_params_kobj = NULL;
-	}
-	if (gaea_kobj) {
-		kobject_put(gaea_kobj);
-		gaea_kobj = NULL;
-	}
+	WRITE_ONCE(mi_gaea_enable, 0);
 	pr_info("gaea: driver unloaded\n");
 }
 

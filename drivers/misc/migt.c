@@ -732,7 +732,7 @@ static const struct kernel_param_ops migt_param_viptask_ops = {
 	.set = migt_param_viptask_set,
 	.get = migt_param_viptask_get,
 };
-module_param_cb(mi_viptask, &migt_param_viptask_ops, NULL, 0666);
+module_param_cb(mi_viptask, &migt_param_viptask_ops, NULL, 0664);
 MODULE_PARM_DESC(mi_viptask, "Manage MIGT VIP tasks via tid[:tid...][-duration]");
 
 /* Task Group Management Sysfs Callbacks */
@@ -842,31 +842,31 @@ MODULE_PARM_DESC(flt_low_freq, "Cluster floor frequencies");
 module_param_string(flt_choose_avg_num, flt_choose_avg_num, sizeof(flt_choose_avg_num), 0664);
 MODULE_PARM_DESC(flt_choose_avg_num, "Moving average sample window size");
 
-module_param(migt_freq, int, 0777);
+module_param(migt_freq, int, 0664);
 MODULE_PARM_DESC(migt_freq, "Frequency kick floor in kHz");
 
-module_param(migt_ms, int, 0777);
+module_param(migt_ms, int, 0664);
 MODULE_PARM_DESC(migt_ms, "Frequency kick duration in ms");
 
-module_param(migt_thresh, int, 0777);
+module_param(migt_thresh, int, 0664);
 MODULE_PARM_DESC(migt_thresh, "CPU load trigger threshold percentage");
 
-module_param(boost_policy, int, 0777);
+module_param(boost_policy, int, 0664);
 MODULE_PARM_DESC(boost_policy, "MIGT boost policy bitmask");
 
-module_param(fps_variance_ratio, int, 0777);
+module_param(fps_variance_ratio, int, 0664);
 MODULE_PARM_DESC(fps_variance_ratio, "Permitted frame variance ratio");
 
-module_param(super_task_max_num, int, 0777);
+module_param(super_task_max_num, int, 0664);
 MODULE_PARM_DESC(super_task_max_num, "Maximum concurrent super tasks elevated to Prime core");
 
-module_param(migt_ceiling_freq, int, 0777);
+module_param(migt_ceiling_freq, int, 0664);
 MODULE_PARM_DESC(migt_ceiling_freq, "Frequency kick ceiling in kHz");
 
-module_param(stask_candidate_num, int, 0777);
+module_param(stask_candidate_num, int, 0664);
 MODULE_PARM_DESC(stask_candidate_num, "Super task candidate pool count");
 
-module_param(fas_power_mod, int, 0777);
+module_param(fas_power_mod, int, 0664);
 MODULE_PARM_DESC(fas_power_mod, "Frame-aware power budget mode");
 
 module_param(glk_minfreq, int, 0664);

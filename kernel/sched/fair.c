@@ -26,6 +26,7 @@
 #include <trace/events/sched.h>
 
 #include "walt.h"
+#include <linux/gaea.h>
 
 #ifdef CONFIG_SMP
 static inline bool task_fits_max(struct task_struct *p, int cpu);
@@ -128,10 +129,10 @@ int __weak arch_asym_cpu_priority(int cpu)
 
 /*
  * The margin used when comparing utilization with CPU capacity.
- *
- * (default: ~20%)
+ * Dynamic EAS headroom tunable via GAEA /sys/module/gaea/parameters/gaea_capacity_margin
+ * (default: 1280 = ~20% headroom).
  */
-#define fits_capacity(cap, max)	((cap) * 1280 < (max) * 1024)
+#define fits_capacity(cap, max)	((cap) * READ_ONCE(gaea_capacity_margin) < (max) * 1024)
 
 #endif
 
@@ -1407,6 +1408,16 @@ static void update_curr(struct cfs_rq *cfs_rq)
 		return;
 
 	if (resched || !protect_slice(curr)) {
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+		if (entity_is_task(curr)) {
+			struct sched_entity *next_se = __pick_eevdf(cfs_rq, false);
+			if (next_se && entity_is_task(next_se)) {
+				u64 delta = curr->sum_exec_runtime - curr->prev_sum_exec_runtime;
+				if (gaea_should_suppress_preemption(task_of(curr), task_of(next_se), delta))
+					return;
+			}
+		}
+#endif
                 resched_curr(rq);
 		clear_buddies(cfs_rq, curr);
 	}
@@ -4842,6 +4853,9 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
 	unsigned long uclamp_min = uclamp_eff_value(p, UCLAMP_MIN);
 	unsigned long uclamp_max = uclamp_eff_value(p, UCLAMP_MAX);
 	unsigned long util = task_util_est(p);
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+	util = gaea_clamp_task_util(p, util);
+#endif
 	/*
 	 * Return true only if the cpu fully fits the task requirements, which
 	 * include the utilization but also the performance hints.
@@ -8735,8 +8749,12 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 #else
 			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync, 1);
 #endif
-			if (new_cpu >= 0)
+			if (new_cpu >= 0) {
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+				new_cpu = gaea_select_cpu_override(p, prev_cpu, new_cpu);
+#endif
 				return new_cpu;
+			}
 			new_cpu = prev_cpu;
 		}
 
@@ -8774,6 +8792,9 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	}
 	rcu_read_unlock();
 
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+	new_cpu = gaea_select_cpu_override(p, prev_cpu, new_cpu);
+#endif
 	return new_cpu;
 }
 
@@ -9054,6 +9075,13 @@ pick:
 	return;
 
 preempt:
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+	if (curr && p) {
+		u64 delta = curr->se.sum_exec_runtime - curr->se.prev_sum_exec_runtime;
+		if (gaea_should_suppress_preemption(curr, p, delta))
+			return;
+	}
+#endif
 	if (preempt_action == PREEMPT_WAKEUP_SHORT)
 		cancel_protect_slice(se);
 

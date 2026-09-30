@@ -2544,74 +2544,6 @@ static ssize_t miui_home_uid_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(miui_home_uid);
 
-/*
- * Dynamic sysfs compatibility kobjects for gaea and migt
- */
-static struct kobject *gaea_kobj;
-static struct kobject *gaea_params_kobj;
-static struct kobject *migt_kobj;
-static struct kobject *migt_params_kobj;
-
-static int mi_gaea_enable = 1;
-
-static ssize_t gaea_enable_show(struct kobject *kobj,
-				struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%d\n", mi_gaea_enable);
-}
-
-static ssize_t gaea_enable_store(struct kobject *kobj,
-				 struct kobj_attribute *attr,
-				 const char *buf, size_t count)
-{
-	int val;
-
-	if (kstrtoint(buf, 10, &val))
-		return -EINVAL;
-	mi_gaea_enable = !!val;
-	return count;
-}
-
-static struct kobj_attribute gaea_enable_attr =
-	__ATTR(mi_gaea_enable, 0664, gaea_enable_show, gaea_enable_store);
-
-static struct attribute *gaea_attrs[] = {
-	&gaea_enable_attr.attr,
-	NULL,
-};
-
-static const struct attribute_group gaea_attr_group = {
-	.attrs = gaea_attrs,
-};
-
-static ssize_t migt_viptask_show(struct kobject *kobj,
-				 struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%d\n",
-			 atomic_read(&metis_active_boosted_tasks));
-}
-
-static ssize_t migt_viptask_store(struct kobject *kobj,
-				  struct kobj_attribute *attr,
-				  const char *buf, size_t count)
-{
-	int ret = metis_parse_and_boost_tids(buf, count, 2000, false);
-
-	return ret ? ret : count;
-}
-
-static struct kobj_attribute migt_viptask_attr =
-	__ATTR(mi_viptask, 0664, migt_viptask_show, migt_viptask_store);
-
-static struct attribute *migt_attrs[] = {
-	&migt_viptask_attr.attr,
-	NULL,
-};
-
-static const struct attribute_group migt_attr_group = {
-	.attrs = migt_attrs,
-};
-
 static struct attribute *metis_attrs[] = {
 	&dev_attr_version.attr,
 	&dev_attr_is_break_enable.attr,
@@ -2830,35 +2762,6 @@ static int __init metis_init(void)
 	else
 		metis_link_registered = true;
 
-	/* Register dynamic sysfs compatibility groups for gaea and migt */
-	if (module_kset) {
-		gaea_kobj = kobject_create_and_add("gaea", &module_kset->kobj);
-		if (gaea_kobj) {
-			gaea_params_kobj = kobject_create_and_add("parameters", gaea_kobj);
-			if (gaea_params_kobj) {
-				ret = sysfs_create_group(gaea_params_kobj, &gaea_attr_group);
-				if (ret) {
-					pr_warn("metis: failed to create gaea sysfs group: %d\n", ret);
-					kobject_put(gaea_params_kobj);
-					gaea_params_kobj = NULL;
-				}
-			}
-		}
-
-		migt_kobj = kobject_create_and_add("migt", &module_kset->kobj);
-		if (migt_kobj) {
-			migt_params_kobj = kobject_create_and_add("parameters", migt_kobj);
-			if (migt_params_kobj) {
-				ret = sysfs_create_group(migt_params_kobj, &migt_attr_group);
-				if (ret) {
-					pr_warn("metis: failed to create migt sysfs group: %d\n", ret);
-					kobject_put(migt_params_kobj);
-					migt_params_kobj = NULL;
-				}
-			}
-		}
-	}
-
 	pr_info("metis: driver initialized (v%s) on SM8250 / pipa\n",
 		DRIVER_VERSION);
 	return 0;
@@ -2870,26 +2773,6 @@ static void __exit metis_exit(void)
 	struct metis_task_boost_entry *t_entry, *t_tmp;
 	struct metis_latency_group *g_entry, *g_tmp;
 	int i;
-
-	if (migt_params_kobj) {
-		sysfs_remove_group(migt_params_kobj, &migt_attr_group);
-		kobject_put(migt_params_kobj);
-		migt_params_kobj = NULL;
-	}
-	if (migt_kobj) {
-		kobject_put(migt_kobj);
-		migt_kobj = NULL;
-	}
-
-	if (gaea_params_kobj) {
-		sysfs_remove_group(gaea_params_kobj, &gaea_attr_group);
-		kobject_put(gaea_params_kobj);
-		gaea_params_kobj = NULL;
-	}
-	if (gaea_kobj) {
-		kobject_put(gaea_kobj);
-		gaea_kobj = NULL;
-	}
 
 	if (metis_link_registered) {
 		misc_deregister(&metis_link_misc_dev);

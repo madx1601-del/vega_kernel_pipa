@@ -655,7 +655,7 @@ config FORCE_FAST_CHARGE
 	  This allows users to override default charge rate for USB
 
 config METIS_DRIVER
-	tristate "Qualcomm SM8250 /dev/metis Interoperability Driver"
+	bool "Qualcomm SM8250 /dev/metis Interoperability Driver"
 	depends on CPU_FREQ
 	default y
 	help

@@ -42,12 +42,19 @@
 
 #include <uapi/linux/migt.h>
 #include <linux/migt.h>
+#include <linux/metis.h>
 
 #define DRIVER_NAME "migt"
 #define DRIVER_VERSION "1.0.0-sm8250-pipa"
 
 #define AID_ROOT       0
 #define AID_SYSTEM     1000
+
+int migt_dev_minor = -1;
+EXPORT_SYMBOL_GPL(migt_dev_minor);
+
+int migt_reset_dev_minor = -1;
+EXPORT_SYMBOL_GPL(migt_reset_dev_minor);
 #define AID_GRAPHICS   1003
 #define AID_APP_START  10000
 
@@ -953,6 +960,7 @@ static int __init migt_driver_init(void)
 		pr_err("migt: failed to register /dev/migt miscdevice (ret=%d)\n", ret);
 		goto err_cpufreq;
 	}
+	migt_dev_minor = migt_misc_dev.minor;
 
 	/* Register /dev/migt_reset (0666) */
 	ret = misc_register(&migt_reset_misc_dev);
@@ -960,6 +968,7 @@ static int __init migt_driver_init(void)
 		pr_err("migt: failed to register /dev/migt_reset miscdevice (ret=%d)\n", ret);
 		goto err_misc_migt;
 	}
+	migt_reset_dev_minor = migt_reset_misc_dev.minor;
 
 	/* Initialize dynamic margins for default 60Hz */
 	migt_update_margin_from_delta(target_delta);
@@ -968,6 +977,7 @@ static int __init migt_driver_init(void)
 	return 0;
 
 err_misc_migt:
+	migt_dev_minor = -1;
 	misc_deregister(&migt_misc_dev);
 err_cpufreq:
 	cpufreq_unregister_notifier(&migt_cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
@@ -978,6 +988,8 @@ static void __exit migt_driver_exit(void)
 {
 	cancel_delayed_work_sync(&migt_boost_work);
 
+	migt_dev_minor = -1;
+	migt_reset_dev_minor = -1;
 	misc_deregister(&migt_reset_misc_dev);
 	misc_deregister(&migt_misc_dev);
 	cpufreq_unregister_notifier(&migt_cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);

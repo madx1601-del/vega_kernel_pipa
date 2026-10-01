@@ -43,6 +43,31 @@
 #include <linux/sched/mm.h>
 
 #include <uapi/linux/metis.h>
+#include <linux/metis.h>
+
+int metis_dev_minor = -1;
+EXPORT_SYMBOL_GPL(metis_dev_minor);
+
+int metis_link_dev_minor = -1;
+EXPORT_SYMBOL_GPL(metis_link_dev_minor);
+
+bool is_metis_or_migt_inode(struct inode *inode)
+{
+	int minor;
+
+	if (!inode || !S_ISCHR(inode->i_mode) || imajor(inode) != MISC_MAJOR)
+		return false;
+
+	minor = iminor(inode);
+	if ((metis_dev_minor >= 0 && minor == metis_dev_minor) ||
+	    (metis_link_dev_minor >= 0 && minor == metis_link_dev_minor) ||
+	    (migt_dev_minor >= 0 && minor == migt_dev_minor) ||
+	    (migt_reset_dev_minor >= 0 && minor == migt_reset_dev_minor))
+		return true;
+
+	return false;
+}
+EXPORT_SYMBOL_GPL(is_metis_or_migt_inode);
 
 #define DRIVER_NAME "metis"
 #define DRIVER_VERSION "1.0.0-sm8250-pipa"
@@ -2755,12 +2780,15 @@ static int __init metis_init(void)
 		metis_silver_mask_initialised = false;
 		return ret;
 	}
+	metis_dev_minor = metis_misc_dev.minor;
 
 	ret = misc_register(&metis_link_misc_dev);
 	if (ret)
 		pr_warn("metis: failed to register misc device metis_link: %d\n", ret);
-	else
+	else {
 		metis_link_registered = true;
+		metis_link_dev_minor = metis_link_misc_dev.minor;
+	}
 
 	pr_info("metis: driver initialized (v%s) on SM8250 / pipa\n",
 		DRIVER_VERSION);
@@ -2773,6 +2801,9 @@ static void __exit metis_exit(void)
 	struct metis_task_boost_entry *t_entry, *t_tmp;
 	struct metis_latency_group *g_entry, *g_tmp;
 	int i;
+
+	metis_dev_minor = -1;
+	metis_link_dev_minor = -1;
 
 	if (metis_link_registered) {
 		misc_deregister(&metis_link_misc_dev);

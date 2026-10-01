@@ -23,7 +23,9 @@ static DEFINE_SPINLOCK(kernfs_rename_lock);	/* kn->parent and ->name */
 static char kernfs_pr_cont_buf[PATH_MAX];	/* protected by rename_lock */
 static DEFINE_SPINLOCK(kernfs_idr_lock);	/* root->ino_idr */
 
+#ifndef rb_to_kn
 #define rb_to_kn(X) rb_entry((X), struct kernfs_node, rb)
+#endif
 
 static bool kernfs_active(struct kernfs_node *kn)
 {

@@ -33,6 +33,8 @@ struct kernfs_iattrs {
 /* +1 to avoid triggering overflow warning when negating it */
 #define KN_DEACTIVATED_BIAS		(INT_MIN + 1)
 
+#define rb_to_kn(X) rb_entry((X), struct kernfs_node, rb)
+
 /* KERNFS_TYPE_MASK and types are defined in include/linux/kernfs.h */
 
 /**

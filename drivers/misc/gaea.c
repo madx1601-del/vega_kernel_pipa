@@ -30,6 +30,7 @@
 #include <linux/rbtree.h>
 #include <linux/gaea.h>
 #include <uapi/linux/metis.h>
+#include <linux/metis.h>
 
 #define GAEA_VERSION "1.2.0-cleanroom"
 
@@ -445,6 +446,15 @@ static int __init gaea_init(void)
 	cpumask_set_cpu(7, &gaea_gold_mask); /* Includes Prime CPU 7 */
 
 	WRITE_ONCE(mi_gaea_enable, 1);
+
+	{
+		struct kobject *kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
+
+		if (kobj) {
+			metis_set_kobj_params_system_gid(kobj);
+			kobject_put(kobj);
+		}
+	}
 
 	pr_info("gaea: Xiaomi GAEA Subsystem v%s initialized (clamp=%u, margin=%u)\n",
 		GAEA_VERSION, gaea_silver_clamp, gaea_capacity_margin);

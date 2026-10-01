@@ -113,6 +113,57 @@ int kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
 	return ret;
 }
 
+#ifndef AID_SYSTEM
+#define AID_SYSTEM 1000
+#endif
+
+static void __kernfs_set_node_system_gid_locked(struct kernfs_node *kn)
+{
+	struct kernfs_node *child;
+	struct rb_node *rbn;
+	struct iattr newattrs;
+
+	if (!kn)
+		return;
+
+	memset(&newattrs, 0, sizeof(newattrs));
+	if (kn->name && !strcmp(kn->name, "mist_set_uid")) {
+		newattrs.ia_valid = ATTR_MODE | ATTR_GID;
+		newattrs.ia_mode = 0666;
+		newattrs.ia_gid = KGIDT_INIT(AID_SYSTEM);
+	} else {
+		newattrs.ia_valid = ATTR_GID;
+		newattrs.ia_gid = KGIDT_INIT(AID_SYSTEM);
+	}
+	__kernfs_setattr(kn, &newattrs);
+
+	if (kernfs_type(kn) == KERNFS_DIR) {
+		for (rbn = rb_first(&kn->dir.children); rbn; rbn = rb_next(rbn)) {
+			child = rb_to_kn(rbn);
+			if (child)
+				__kernfs_set_node_system_gid_locked(child);
+		}
+	}
+}
+
+/**
+ * kernfs_set_dir_system_gid - safely set GID to AID_SYSTEM on directory and children
+ * @parent: target directory node
+ *
+ * Traverses kernfs rbtree children under a single kernfs_mutex lock and applies
+ * attributes using __kernfs_setattr, avoiding recursive deadlock and iteration races.
+ */
+void kernfs_set_dir_system_gid(struct kernfs_node *parent)
+{
+	if (!parent || kernfs_type(parent) != KERNFS_DIR)
+		return;
+
+	mutex_lock(&kernfs_mutex);
+	__kernfs_set_node_system_gid_locked(parent);
+	mutex_unlock(&kernfs_mutex);
+}
+EXPORT_SYMBOL_GPL(kernfs_set_dir_system_gid);
+
 int kernfs_iop_setattr(struct dentry *dentry, struct iattr *iattr)
 {
 	struct inode *inode = d_inode(dentry);

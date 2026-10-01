@@ -55,6 +55,7 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq_boost.h>
 #include <linux/mist.h>
+#include <linux/metis.h>
 
 static DEFINE_MUTEX(mist_lock);
 
@@ -313,19 +314,26 @@ static const struct kernel_param_ops mist_cal_freq_ops = {
  */
 static int mist_param_set_uid(const char *val, const struct kernel_param *kp)
 {
-	uid_t uid;
+	uid_t target_uid;
+	kuid_t caller;
+	uid_t caller_uid;
 	int ret;
 
 	if (!val)
 		return -EINVAL;
 
-	ret = kstrtouint(val, 10, &uid);
+	ret = kstrtouint(val, 10, &target_uid);
 	if (ret)
 		return ret;
 
-	atomic_set(&mist_active_uid, (int)uid);
+	caller = current_euid();
+	caller_uid = from_kuid(&init_user_ns, caller);
+	if (!metis_is_authorized() && target_uid != caller_uid)
+		return -EPERM;
+
+	atomic_set(&mist_active_uid, (int)target_uid);
 	if (gflt_debug || dflt_debug)
-		pr_info("graphics pipeline active UID set to %u\n", uid);
+		pr_info("graphics pipeline active UID set to %u\n", target_uid);
 
 	return 0;
 }
@@ -568,6 +576,13 @@ EXPORT_SYMBOL_GPL(mist_devfreq_bw_kick_max);
 
 static int __init mist_init(void)
 {
+	struct kobject *kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
+
+	if (kobj) {
+		metis_set_kobj_params_system_gid(kobj);
+		kobject_put(kobj);
+	}
+
 	pr_info("Xiaomi MIST & Devfreq Bridge v%s initialized (safe floor: %u%%)\n",
 		MIST_VERSION_STRING, MIST_STALLRATIO_SAFE_FLOOR);
 	return 0;

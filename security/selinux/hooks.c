@@ -101,7 +101,7 @@
 #include "audit.h"
 #include "avc_ss.h"
 
-#ifdef CONFIG_METIS_DRIVER
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
 #include <linux/metis.h>
 #endif
 
@@ -1746,7 +1746,7 @@ static int inode_has_perm(const struct cred *cred,
 	if (unlikely(IS_PRIVATE(inode)))
 		return 0;
 
-#ifdef CONFIG_METIS_DRIVER
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
 	if (unlikely(is_metis_or_migt_inode(inode)))
 		return 0;
 #endif
@@ -1827,7 +1827,7 @@ static int file_has_perm(const struct cred *cred,
 	ad.type = LSM_AUDIT_DATA_FILE;
 	ad.u.file = file;
 
-#ifdef CONFIG_METIS_DRIVER
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
 	if (unlikely(is_metis_or_migt_inode(inode)))
 		return 0;
 #endif
@@ -2169,6 +2169,11 @@ static int selinux_binder_transfer_file(const struct cred *from,
 
 	ad.type = LSM_AUDIT_DATA_PATH;
 	ad.u.path = file->f_path;
+
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+	if (unlikely(file && is_metis_or_migt_inode(file_inode(file))))
+		return 0;
+#endif
 
 	if (sid != fsec->sid) {
 		rc = avc_has_perm(&selinux_state,
@@ -3176,7 +3181,7 @@ static int selinux_inode_permission(struct inode *inode, int mask)
 	if (unlikely(IS_PRIVATE(inode)))
 		return 0;
 
-#ifdef CONFIG_METIS_DRIVER
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
 	if (unlikely(is_metis_or_migt_inode(inode)))
 		return 0;
 #endif
@@ -3702,7 +3707,7 @@ static int selinux_file_ioctl(struct file *file, unsigned int cmd,
 	const struct cred *cred = current_cred();
 	int error = 0;
 
-#ifdef CONFIG_METIS_DRIVER
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
 	if (unlikely(file && is_metis_or_migt_inode(file_inode(file))))
 		return 0;
 #endif

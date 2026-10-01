@@ -810,10 +810,22 @@ static const struct kernel_param_ops migt_param_clean_user_ops = {
 module_param_cb(clean_user_group, &migt_param_clean_user_ops, NULL, 0664);
 
 /* Remaining Module Parameters */
-module_param(flw_enable, bool, 0664);
+static int migt_get_bool_num(char *buffer, const struct kernel_param *kp)
+{
+	if (!kp || !kp->arg)
+		return -EINVAL;
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", *(bool *)kp->arg ? 1 : 0);
+}
+
+static const struct kernel_param_ops migt_bool_num_ops = {
+	.set = param_set_bool,
+	.get = migt_get_bool_num,
+};
+
+module_param_cb(flw_enable, &migt_bool_num_ops, &flw_enable, 0664);
 MODULE_PARM_DESC(flw_enable, "FLW Frame Latency Window Master Enable");
 
-module_param(flw_freq_enable, bool, 0664);
+module_param_cb(flw_freq_enable, &migt_bool_num_ops, &flw_freq_enable, 0664);
 MODULE_PARM_DESC(flw_freq_enable, "FLW CPU Frequency Floor Boost Enable");
 
 module_param(flw_debug, int, 0664);
@@ -837,10 +849,10 @@ MODULE_PARM_DESC(flt_in_frame_up_margin, "In-frame early boost margin");
 module_param(flt_in_frame_down_margin, int, 0664);
 MODULE_PARM_DESC(flt_in_frame_down_margin, "In-frame down-scale margin");
 
-module_param(frame_boost_enable, bool, 0664);
+module_param_cb(frame_boost_enable, &migt_bool_num_ops, &frame_boost_enable, 0664);
 MODULE_PARM_DESC(frame_boost_enable, "Frame boost master switch");
 
-module_param(flt_preboost_gamemode, bool, 0664);
+module_param_cb(flt_preboost_gamemode, &migt_bool_num_ops, &flt_preboost_gamemode, 0664);
 MODULE_PARM_DESC(flt_preboost_gamemode, "Active game mode notification flag");
 
 module_param_string(flt_low_freq, flt_low_freq, sizeof(flt_low_freq), 0664);
@@ -972,6 +984,14 @@ static int __init migt_driver_init(void)
 
 	/* Initialize dynamic margins for default 60Hz */
 	migt_update_margin_from_delta(target_delta);
+
+	{
+		struct kobject *kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
+		if (kobj) {
+			metis_set_kobj_params_system_gid(kobj);
+			kobject_put(kobj);
+		}
+	}
 
 	pr_info("migt: driver v%s initialized successfully on SM8250 (pipa)\n", DRIVER_VERSION);
 	return 0;

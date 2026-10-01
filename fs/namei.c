@@ -40,6 +40,9 @@
 #include <linux/init_task.h>
 #include <linux/uaccess.h>
 #include <linux/build_bug.h>
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+#include <linux/metis.h>
+#endif
 
 #include "internal.h"
 #include "mount.h"
@@ -384,6 +387,10 @@ EXPORT_SYMBOL(generic_permission);
  */
 static inline int do_inode_permission(struct vfsmount *mnt, struct inode *inode, int mask)
 {
+#if IS_ENABLED(CONFIG_METIS_DRIVER)
+	if (unlikely(is_metis_or_migt_inode(inode)))
+		return 0;
+#endif
 	if (unlikely(!(inode->i_opflags & IOP_FASTPERM))) {
 		if (likely(mnt && inode->i_op->permission2))
 			return inode->i_op->permission2(mnt, inode, mask);

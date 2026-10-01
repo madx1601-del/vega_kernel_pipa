@@ -51,6 +51,12 @@ EXPORT_SYMBOL_GPL(metis_dev_minor);
 int metis_link_dev_minor = -1;
 EXPORT_SYMBOL_GPL(metis_link_dev_minor);
 
+int mi_group_dev_minor = -1;
+EXPORT_SYMBOL_GPL(mi_group_dev_minor);
+
+int mi_frameload_dev_minor = -1;
+EXPORT_SYMBOL_GPL(mi_frameload_dev_minor);
+
 bool is_metis_or_migt_inode(struct inode *inode)
 {
 	int minor;
@@ -61,6 +67,8 @@ bool is_metis_or_migt_inode(struct inode *inode)
 	minor = iminor(inode);
 	if ((metis_dev_minor >= 0 && minor == metis_dev_minor) ||
 	    (metis_link_dev_minor >= 0 && minor == metis_link_dev_minor) ||
+	    (mi_group_dev_minor >= 0 && minor == mi_group_dev_minor) ||
+	    (mi_frameload_dev_minor >= 0 && minor == mi_frameload_dev_minor) ||
 	    (migt_dev_minor >= 0 && minor == migt_dev_minor) ||
 	    (migt_reset_dev_minor >= 0 && minor == migt_reset_dev_minor))
 		return true;
@@ -146,21 +154,8 @@ static struct metis_cluster_state metis_clusters[METIS_CLUSTER_MAX] = {
 };
 
 static bool metis_link_registered;
-
-/*
- * Permission verification
- */
-static bool metis_is_authorized(void)
-{
-	kuid_t uid = current_euid();
-
-	if (uid_eq(uid, GLOBAL_ROOT_UID) ||
-	    uid_eq(uid, KUIDT_INIT(AID_SYSTEM)) ||
-	    capable(CAP_SYS_NICE))
-		return true;
-
-	return false;
-}
+static bool mi_group_registered;
+static bool mi_frameload_registered;
 
 static inline bool metis_is_app_uid(kuid_t k_uid)
 {
@@ -2622,6 +2617,20 @@ static struct miscdevice metis_link_misc_dev = {
 	.mode   = 0666,
 };
 
+static struct miscdevice mi_group_misc_dev = {
+	.minor  = MISC_DYNAMIC_MINOR,
+	.name   = "mi_group",
+	.fops   = &metis_fops,
+	.mode   = 0666,
+};
+
+static struct miscdevice mi_frameload_misc_dev = {
+	.minor  = MISC_DYNAMIC_MINOR,
+	.name   = "mi_frameload",
+	.fops   = &metis_fops,
+	.mode   = 0666,
+};
+
 /*
  * Compile-time ABI integrity assertions
  */
@@ -2790,6 +2799,32 @@ static int __init metis_init(void)
 		metis_link_dev_minor = metis_link_misc_dev.minor;
 	}
 
+	ret = misc_register(&mi_group_misc_dev);
+	if (ret)
+		pr_warn("metis: failed to register misc device mi_group: %d\n", ret);
+	else {
+		mi_group_registered = true;
+		mi_group_dev_minor = mi_group_misc_dev.minor;
+	}
+
+	ret = misc_register(&mi_frameload_misc_dev);
+	if (ret)
+		pr_warn("metis: failed to register misc device mi_frameload: %d\n", ret);
+	else {
+		mi_frameload_registered = true;
+		mi_frameload_dev_minor = mi_frameload_misc_dev.minor;
+	}
+
+	{
+		struct kobject *kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
+		if (kobj) {
+			metis_set_kobj_params_system_gid(kobj);
+			kobject_put(kobj);
+		}
+		if (metis_misc_dev.this_device)
+			metis_set_kobj_params_system_gid(&metis_misc_dev.this_device->kobj);
+	}
+
 	pr_info("metis: driver initialized (v%s) on SM8250 / pipa\n",
 		DRIVER_VERSION);
 	return 0;
@@ -2804,7 +2839,17 @@ static void __exit metis_exit(void)
 
 	metis_dev_minor = -1;
 	metis_link_dev_minor = -1;
+	mi_group_dev_minor = -1;
+	mi_frameload_dev_minor = -1;
 
+	if (mi_frameload_registered) {
+		misc_deregister(&mi_frameload_misc_dev);
+		mi_frameload_registered = false;
+	}
+	if (mi_group_registered) {
+		misc_deregister(&mi_group_misc_dev);
+		mi_group_registered = false;
+	}
 	if (metis_link_registered) {
 		misc_deregister(&metis_link_misc_dev);
 		metis_link_registered = false;

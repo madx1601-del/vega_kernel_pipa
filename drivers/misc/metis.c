@@ -941,9 +941,6 @@ module_param_named(ip_prefer_cluster, ip_prefer_cluster, int, 0664);
 static int metis_schlat_enable = 1;
 module_param_named(metis_schlat_enable, metis_schlat_enable, int, 0664);
 
-static int metis_schlat_monitor = 1;
-module_param_named(metis_schlat_monitor, metis_schlat_monitor, int, 0664);
-
 static int metis_wakeup_enable;
 module_param_named(metis_wakeup_enable, metis_wakeup_enable, int, 0664);
 

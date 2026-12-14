@@ -323,6 +323,20 @@ static int _acd_store(struct adreno_device *adreno_dev, unsigned int val)
 	return gmu_core_acd_set(device, val);
 }
 
+static bool kgsl_perfcounter_enabled = true;
+
+static unsigned int _perfcounter_show(struct adreno_device *adreno_dev)
+{
+	return READ_ONCE(kgsl_perfcounter_enabled) ? 1 : 0;
+}
+
+static int _perfcounter_store(struct adreno_device *adreno_dev,
+			      unsigned int val)
+{
+	WRITE_ONCE(kgsl_perfcounter_enabled, val != 0);
+	return 0;
+}
+
 static ssize_t _sysfs_store_u32(struct device *dev,
 		struct device_attribute *attr,
 		const char *buf, size_t count)
@@ -415,6 +429,7 @@ static ADRENO_SYSFS_BOOL(throttling);
 static ADRENO_SYSFS_BOOL(ifpc);
 static ADRENO_SYSFS_RO_U32(ifpc_count);
 static ADRENO_SYSFS_BOOL(acd);
+static ADRENO_SYSFS_BOOL(perfcounter);
 
 
 static const struct attribute *_attr_list[] = {
@@ -437,6 +452,7 @@ static const struct attribute *_attr_list[] = {
 	&adreno_attr_ifpc_count.attr.attr,
 	&adreno_attr_preempt_count.attr.attr,
 	&adreno_attr_acd.attr.attr,
+	&adreno_attr_perfcounter.attr.attr,
 	NULL,
 };
 

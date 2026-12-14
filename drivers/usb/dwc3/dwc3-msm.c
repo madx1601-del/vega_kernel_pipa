@@ -39,6 +39,7 @@
 #include <linux/extcon.h>
 #include <linux/reset.h>
 #include <linux/clk/qcom.h>
+#include <linux/usb_notify.h>
 
 #include "power.h"
 #include "core.h"
@@ -3742,6 +3743,22 @@ static ssize_t usb_data_enabled_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(usb_data_enabled);
 
+static void dwc3_msm_sec_usb_ctrl_cb(void *ctx, bool data_en,
+				     bool host_blocked, bool client_blocked)
+{
+	struct dwc3_msm *mdwc = ctx;
+
+	if (!mdwc)
+		return;
+
+	mdwc->usb_data_enabled = data_en && !client_blocked;
+	if (!mdwc->usb_data_enabled) {
+		mdwc->vbus_active = false;
+		mdwc->id_state = DWC3_ID_FLOAT;
+		dwc3_ext_event_notify(mdwc);
+	}
+}
+
 static int dwc3_msm_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node, *dwc3_node;
@@ -4125,6 +4142,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	device_create_file(&pdev->dev, &dev_attr_usb_compliance_mode);
 	device_create_file(&pdev->dev, &dev_attr_bus_vote);
 	device_create_file(&pdev->dev, &dev_attr_usb_data_enabled);
+	sec_usb_notify_register_ctrl(dwc3_msm_sec_usb_ctrl_cb, mdwc);
 
 	return 0;
 
@@ -4148,6 +4166,7 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 
 	device_remove_file(&pdev->dev, &dev_attr_mode);
 	device_remove_file(&pdev->dev, &dev_attr_usb_data_enabled);
+	sec_usb_notify_register_ctrl(NULL, NULL);
 
 	if (mdwc->dpdm_nb.notifier_call) {
 		regulator_unregister_notifier(mdwc->dpdm_reg, &mdwc->dpdm_nb);

@@ -1,0 +1,8 @@
+config USB_NOTIFY_LAYER
+	bool "Samsung USB Notification and Port Control Layer"
+	depends on USB_SUPPORT
+	default n
+	help
+	  Exposes /sys/class/usb_notify/usb_control/*,
+	  /sys/class/host_notify/usb_otg/*, and /proc/usblog, and gates
+	  USB data / OTG host activation via dwc3-msm.

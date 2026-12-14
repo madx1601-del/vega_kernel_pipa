@@ -43,6 +43,15 @@
 #define F2FS_IOC_DECOMPRESS_FILE	_IO(F2FS_IOCTL_MAGIC, 23)
 #define F2FS_IOC_COMPRESS_FILE		_IO(F2FS_IOCTL_MAGIC, 24)
 #define F2FS_IOC_START_ATOMIC_REPLACE	_IO(F2FS_IOCTL_MAGIC, 25)
+#define F2FS_IOC_GET_VALID_NODE_COUNT	_IOR(F2FS_IOCTL_MAGIC, 32, __u32)
+
+struct f2fs_comp_info {
+	__u64 size;
+	__u64 compr_blocks;
+	__u64 compr_level;
+};
+#define F2FS_IOC_STAT_COMPRESS_FILE	_IOWR(F2FS_IOCTL_MAGIC, 33,	\
+						struct f2fs_comp_info)
 
 /*
  * should be same as XFS_IOC_GOINGDOWN.

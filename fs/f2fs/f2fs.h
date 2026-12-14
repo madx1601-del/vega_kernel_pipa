@@ -1758,6 +1758,15 @@ struct f2fs_sb_info {
 	/* migration granularity of garbage collection, unit: segment */
 	unsigned int migration_granularity;
 
+	/* Samsung One UI F2FS sysfs tunables */
+	unsigned int mp_uid;
+	unsigned int sec_fua_mode;
+	unsigned int sec_reliable_pinning;
+	unsigned int streamid_attr;
+	unsigned int streamid_bias;
+	unsigned int streamid_enable;
+	unsigned int streamid_threshold;
+
 	/*
 	 * for stat information.
 	 * one is for the LFS mode, and the other is for the SSR mode.

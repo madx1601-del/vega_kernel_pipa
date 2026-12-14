@@ -3479,6 +3479,35 @@ static int f2fs_get_compress_blocks(struct file *filp, unsigned long arg)
 	return put_user(blocks, (u64 __user *)arg);
 }
 
+static int f2fs_ioc_get_valid_node_count(struct file *filp, unsigned long arg)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(file_inode(filp));
+	__u32 count = valid_node_count(sbi);
+
+	return put_user(count, (__u32 __user *)arg);
+}
+
+static int f2fs_ioc_stat_compress_file(struct file *filp, unsigned long arg)
+{
+	struct inode *inode = file_inode(filp);
+	struct f2fs_comp_info info = {};
+
+	if (copy_from_user(&info, (struct f2fs_comp_info __user *)arg,
+			   sizeof(info)))
+		return -EFAULT;
+
+	info.size = i_size_read(inode);
+	info.compr_blocks = f2fs_compressed_file(inode) ?
+		atomic_read(&F2FS_I(inode)->i_compr_blocks) : 0;
+	info.compr_level = F2FS_I(inode)->i_compress_level;
+
+	if (copy_to_user((struct f2fs_comp_info __user *)arg, &info,
+			 sizeof(info)))
+		return -EFAULT;
+
+	return 0;
+}
+
 static int release_compress_blocks(struct dnode_of_data *dn, pgoff_t count)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(dn->inode);
@@ -4341,6 +4370,10 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return f2fs_ioc_decompress_file(filp, arg);
 	case F2FS_IOC_COMPRESS_FILE:
 		return f2fs_ioc_compress_file(filp, arg);
+	case F2FS_IOC_GET_VALID_NODE_COUNT:
+		return f2fs_ioc_get_valid_node_count(filp, arg);
+	case F2FS_IOC_STAT_COMPRESS_FILE:
+		return f2fs_ioc_stat_compress_file(filp, arg);
 	default:
 		return -ENOTTY;
 	}
@@ -4691,6 +4724,8 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case F2FS_IOC_SET_COMPRESS_OPTION:
 	case F2FS_IOC_DECOMPRESS_FILE:
 	case F2FS_IOC_COMPRESS_FILE:
+	case F2FS_IOC_GET_VALID_NODE_COUNT:
+	case F2FS_IOC_STAT_COMPRESS_FILE:
 		break;
 	default:
 		return -ENOIOCTLCMD;

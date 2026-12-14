@@ -5264,6 +5264,25 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		binder_inner_proc_unlock(proc);
 		break;
 	}
+	case BINDER_GET_EXTENDED_ERROR: {
+		struct binder_extended_error ext_err = { 0 };
+
+		if (copy_from_user(&ext_err, ubuf, sizeof(ext_err))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		ext_err.id = 0;
+		ext_err.command = 0;
+		ext_err.param = 0;
+		if (copy_to_user(ubuf, &ext_err, sizeof(ext_err))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		break;
+	}
+	case BINDER_SEC_COMPAT_0X40046220:
+		/* Samsung libbinder compat no-op */
+		break;
 	default:
 		ret = -EINVAL;
 		goto err;

@@ -138,6 +138,16 @@ struct dp_display {
 int dp_display_get_num_of_displays(void);
 int dp_display_get_displays(void **displays, int count);
 int dp_display_get_num_of_streams(void);
+#ifdef CONFIG_SEC_DISPLAYPORT
+int secdp_sysfs_init(void);
+void secdp_sysfs_deinit(void);
+bool dp_display_sec_is_connected(void);
+int dp_display_sec_get_monitor_info(char *vendor, u16 *prod_code, u32 *serial);
+void dp_display_sec_trigger_hpd_reconnect(void);
+#else
+static inline int secdp_sysfs_init(void) { return 0; }
+static inline void secdp_sysfs_deinit(void) {}
+#endif
 #else
 static inline int dp_display_get_num_of_displays(void)
 {

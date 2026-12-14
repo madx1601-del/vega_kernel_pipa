@@ -645,6 +645,27 @@ config USB_CONFIGFS_F_PTP
 	  at the file level. Thus exposing the relevant content but hiding
 	  the system/restricted files.
 
+config USB_F_CONN_GADGET
+	tristate
+
+config USB_CONFIGFS_F_CONN_GADGET
+	bool "Samsung SideSync / DeX-on-PC USB Gadget (conn_gadget)"
+	depends on USB_CONFIGFS
+	select USB_F_CONN_GADGET
+	help
+	  Provides /dev/android_ssusbcon, configfs function conn_gadget, and
+	  /sys/class/android_usb/f_conn_gadget/bInterfaceProtocol.
+
+config USB_F_SS_MON_GADGET
+	tristate
+
+config USB_CONFIGFS_F_SS_MON_GADGET
+	bool "Samsung USB Monitor Gadget (ss_mon)"
+	depends on USB_CONFIGFS
+	select USB_F_SS_MON_GADGET
+	help
+	  Provides configfs function ss_mon and /dev/usb_mtp_gadget.
+
 source "drivers/usb/gadget/legacy/Kconfig"
 
 endif # USB_GADGET

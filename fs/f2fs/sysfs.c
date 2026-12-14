@@ -951,6 +951,15 @@ F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, hot_data_age_threshold, hot_data_age_thresh
 F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, warm_data_age_threshold, warm_data_age_threshold);
 F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, last_age_weight, last_age_weight);
 
+/* Samsung One UI F2FS sysfs compatibility */
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, mp_uid, mp_uid);
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, sec_fua_mode, sec_fua_mode);
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, sec_reliable_pinning, sec_reliable_pinning);
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, streamid_attr, streamid_attr);
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, streamid_bias, streamid_bias);
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, streamid_enable, streamid_enable);
+F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, streamid_threshold, streamid_threshold);
+
 #define ATTR_LIST(name) (&f2fs_attr_##name.attr)
 static struct attribute *f2fs_attrs[] = {
 	ATTR_LIST(gc_min_sleep_time),
@@ -1044,6 +1053,13 @@ static struct attribute *f2fs_attrs[] = {
 	ATTR_LIST(hot_data_age_threshold),
 	ATTR_LIST(warm_data_age_threshold),
 	ATTR_LIST(last_age_weight),
+	ATTR_LIST(mp_uid),
+	ATTR_LIST(sec_fua_mode),
+	ATTR_LIST(sec_reliable_pinning),
+	ATTR_LIST(streamid_attr),
+	ATTR_LIST(streamid_bias),
+	ATTR_LIST(streamid_enable),
+	ATTR_LIST(streamid_threshold),
 	NULL,
 };
 

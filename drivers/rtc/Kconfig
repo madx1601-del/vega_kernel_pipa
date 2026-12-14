@@ -1819,4 +1819,11 @@ config RTC_DRV_GOLDFISH
 	  Goldfish is a code name for the virtual platform developed by Google
 	  for Android emulation.
 
+config RTC_DRV_SEC_PON_ALARM
+	bool "Samsung Power-On Alarm (/dev/power_on_alarm)"
+	depends on RTC_CLASS
+	default n
+	help
+	  Exposes /dev/power_on_alarm for Samsung LPM and alarm JNI.
+
 endif # RTC_CLASS

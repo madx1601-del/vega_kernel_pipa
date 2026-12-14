@@ -30,6 +30,9 @@
 #include "sde_hdcp.h"
 #include "dp_debug.h"
 #include "sde_dbg.h"
+#ifdef CONFIG_SEC_DISPLAYPORT
+#include "sde_edid_parser.h"
+#endif
 
 #define DP_MST_DEBUG(fmt, ...) DP_DEBUG(fmt, ##__VA_ARGS__)
 
@@ -3219,6 +3222,8 @@ static int dp_display_probe(struct platform_device *pdev)
 		goto error;
 	}
 
+	secdp_sysfs_init();
+
 	return 0;
 error:
 	devm_kfree(&pdev->dev, dp);
@@ -3379,6 +3384,59 @@ late_initcall(dp_display_init);
 
 static void __exit dp_display_cleanup(void)
 {
+	secdp_sysfs_deinit();
 	platform_driver_unregister(&dp_display_driver);
 }
 module_exit(dp_display_cleanup);
+
+#ifdef CONFIG_SEC_DISPLAYPORT
+bool dp_display_sec_is_connected(void)
+{
+	struct dp_display_private *dp;
+
+	if (!g_dp_display)
+		return false;
+
+	dp = container_of(g_dp_display, struct dp_display_private, dp_display);
+	return !!dp_display_state_is(DP_STATE_CONNECTED);
+}
+
+int dp_display_sec_get_monitor_info(char *vendor, u16 *prod_code, u32 *serial)
+{
+	struct dp_display_private *dp;
+	struct sde_edid_ctrl *edid_ctrl;
+	struct edid *edid;
+
+	if (!g_dp_display)
+		return -ENODEV;
+
+	dp = container_of(g_dp_display, struct dp_display_private, dp_display);
+	if (!dp->panel || !dp->panel->edid_ctrl)
+		return -ENODEV;
+
+	edid_ctrl = dp->panel->edid_ctrl;
+	edid = edid_ctrl->edid;
+	if (!edid)
+		return -ENODEV;
+
+	memcpy(vendor, edid_ctrl->vendor_id, 4);
+	vendor[3] = '\0';
+	*prod_code = (u16)((edid->prod_code[0] << 8) | edid->prod_code[1]);
+	*serial = le32_to_cpu(edid->serial);
+	return 0;
+}
+
+void dp_display_sec_trigger_hpd_reconnect(void)
+{
+	struct dp_display_private *dp;
+
+	if (!g_dp_display)
+		return;
+
+	dp = container_of(g_dp_display, struct dp_display_private, dp_display);
+	if (dp_display_state_is(DP_STATE_CONNECTED)) {
+		dp_display_state_remove(DP_STATE_CONNECT_NOTIFIED);
+		dp_display_send_hpd_notification(dp);
+	}
+}
+#endif

@@ -29,6 +29,7 @@
 #include <linux/reboot.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
+#include <linux/workqueue.h>
 
 #define TIMER_MARGIN	60		/* Default is 60 seconds */
 static unsigned int soft_margin = TIMER_MARGIN;	/* in seconds */
@@ -53,6 +54,23 @@ module_param(soft_panic, int, 0);
 MODULE_PARM_DESC(soft_panic,
 	"Softdog action, set to 1 to panic, 0 to reboot (default=0)");
 
+static char *soft_reboot_cmd;
+module_param(soft_reboot_cmd, charp, 0644);
+MODULE_PARM_DESC(soft_reboot_cmd,
+	"Reboot command string passed to kernel_restart when softdog fires");
+
+static bool soft_active_on_boot;
+module_param(soft_active_on_boot, bool, 0644);
+MODULE_PARM_DESC(soft_active_on_boot,
+	"Arm softdog automatically on boot/init (default=false)");
+
+static void softdog_reboot_work_fn(struct work_struct *work)
+{
+	kernel_restart(soft_reboot_cmd && *soft_reboot_cmd ? soft_reboot_cmd : NULL);
+}
+
+static DECLARE_WORK(softdog_reboot_work, softdog_reboot_work_fn);
+
 static struct hrtimer softdog_ticktock;
 static struct hrtimer softdog_preticktock;
 
@@ -64,6 +82,9 @@ static enum hrtimer_restart softdog_fire(struct hrtimer *timer)
 	} else if (soft_panic) {
 		pr_crit("Initiating panic\n");
 		panic("Software Watchdog Timer expired");
+	} else if (soft_reboot_cmd && *soft_reboot_cmd) {
+		pr_crit("Initiating system reboot (cmd=%s)\n", soft_reboot_cmd);
+		schedule_work(&softdog_reboot_work);
 	} else {
 		pr_crit("Initiating system reboot\n");
 		emergency_restart();
@@ -155,6 +176,9 @@ static int __init softdog_init(void)
 
 	pr_info("initialized. soft_noboot=%d soft_margin=%d sec soft_panic=%d (nowayout=%d)\n",
 		soft_noboot, softdog_dev.timeout, soft_panic, nowayout);
+
+	if (soft_active_on_boot)
+		softdog_ping(&softdog_dev);
 
 	return 0;
 }

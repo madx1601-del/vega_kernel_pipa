@@ -224,6 +224,23 @@ out:
 	return rq;
 }
 
+static bool ssg_bio_merge(struct blk_mq_hw_ctx *hctx, struct bio *bio)
+{
+	struct request_queue *q = hctx->queue;
+	struct ssg_data *sd = q->elevator->elevator_data;
+	struct request *free = NULL;
+	bool ret;
+
+	spin_lock(&sd->lock);
+	ret = blk_mq_sched_try_merge(q, bio, &free);
+	spin_unlock(&sd->lock);
+
+	if (free)
+		blk_mq_free_request(free);
+
+	return ret;
+}
+
 static bool ssg_has_work(struct blk_mq_hw_ctx *hctx)
 {
 	struct ssg_data *sd = hctx->queue->elevator->elevator_data;
@@ -271,6 +288,7 @@ static struct elevator_type iosched_ssg = {
 	.ops.mq = {
 		.insert_requests	= ssg_insert_requests,
 		.dispatch_request	= ssg_dispatch_request,
+		.bio_merge		= ssg_bio_merge,
 		.has_work		= ssg_has_work,
 		.init_sched		= ssg_init_queue,
 		.exit_sched		= ssg_exit_queue,

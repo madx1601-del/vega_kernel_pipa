@@ -45,6 +45,14 @@
 #include <linux/mmu_notifier.h>
 #include <linux/memory_hotplug.h>
 #include <linux/show_mem_notifier.h>
+#ifdef CONFIG_SAMSUNG_LMKD_DEBUG
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/atomic.h>
+
+static atomic_t oom_lmkd_count = ATOMIC_INIT(0);
+static atomic_t oom_lmkd_cricount = ATOMIC_INIT(0);
+#endif
 
 #include <asm/tlb.h>
 #include "internal.h"
@@ -862,6 +870,9 @@ static void __oom_kill_process(struct task_struct *victim)
 	/* Raise event before sending signal: task reaper must see this */
 	count_vm_event(OOM_KILL);
 	memcg_memory_event_mm(mm, MEMCG_OOM_KILL);
+#ifdef CONFIG_SAMSUNG_LMKD_DEBUG
+	atomic_inc(&oom_lmkd_count);
+#endif
 
 	/*
 	 * We should send SIGKILL before granting access to memory reserves
@@ -1230,8 +1241,11 @@ SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
 		ret = -EINTR;
 		goto drop_mm;
 	}
+	if (test_bit(MMF_OOM_SKIP, &mm->flags))
+		goto out_unlock;
 	if (!__oom_reap_task_mm(mm))
 		ret = -EAGAIN;
+out_unlock:
 	up_read(&mm->mmap_sem);
 
 drop_mm:
@@ -1246,3 +1260,54 @@ put_pid:
 	return -ENOSYS;
 #endif /* CONFIG_MMU */
 }
+
+#ifdef CONFIG_SAMSUNG_LMKD_DEBUG
+static int lmkd_count_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", atomic_read(&oom_lmkd_count));
+	return 0;
+}
+
+static int lmkd_count_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lmkd_count_show, NULL);
+}
+
+static const struct file_operations lmkd_count_fops = {
+	.open		= lmkd_count_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int lmkd_cricount_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", atomic_read(&oom_lmkd_cricount));
+	return 0;
+}
+
+static int lmkd_cricount_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lmkd_cricount_show, NULL);
+}
+
+static const struct file_operations lmkd_cricount_fops = {
+	.open		= lmkd_cricount_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init sec_lmkd_debug_init(void)
+{
+	struct proc_dir_entry *dir = proc_mkdir("lmkd_debug", NULL);
+
+	if (!dir)
+		return -ENOMEM;
+
+	proc_create("lmkd_count", 0444, dir, &lmkd_count_fops);
+	proc_create("lmkd_cricount", 0444, dir, &lmkd_cricount_fops);
+	return 0;
+}
+fs_initcall(sec_lmkd_debug_init);
+#endif

@@ -57,7 +57,6 @@ static unsigned int curr_cap[CLUSTER_MAX];
 /*******************************sysfs start************************************/
 static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
 {
-#if 0
 	int i, j, ntokens = 0;
 	unsigned int val, cpu;
 	const char *cp = buf;
@@ -65,20 +64,28 @@ static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
 	struct cpufreq_policy policy;
 	cpumask_var_t limit_mask;
 
+	if (!zalloc_cpumask_var(&limit_mask, GFP_KERNEL))
+		return -ENOMEM;
+
 	while ((cp = strpbrk(cp + 1, " :")))
 		ntokens++;
 
 	/* CPU:value pair */
-	if (!(ntokens % 2))
+	if (!(ntokens % 2)) {
+		free_cpumask_var(limit_mask);
 		return -EINVAL;
+	}
 
 	cp = buf;
-	cpumask_clear(limit_mask);
 	for (i = 0; i < ntokens; i += 2) {
-		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
+		if (sscanf(cp, "%u:%u", &cpu, &val) != 2) {
+			free_cpumask_var(limit_mask);
 			return -EINVAL;
-		if (cpu > (num_present_cpus() - 1))
+		}
+		if (cpu > (num_present_cpus() - 1)) {
+			free_cpumask_var(limit_mask);
 			return -EINVAL;
+		}
 
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, cpu);
 
@@ -110,7 +117,7 @@ static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
 			cpumask_clear_cpu(j, limit_mask);
 	}
 	put_online_cpus();
-#endif
+	free_cpumask_var(limit_mask);
 
 	return 0;
 }
@@ -136,7 +143,6 @@ module_param_cb(cpu_min_freq, &param_ops_cpu_min_freq, NULL, 0644);
 
 static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
 {
-#if 0
 	int i, j, ntokens = 0;
 	unsigned int val, cpu;
 	const char *cp = buf;
@@ -144,20 +150,28 @@ static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
 	struct cpufreq_policy policy;
 	cpumask_var_t limit_mask;
 
+	if (!zalloc_cpumask_var(&limit_mask, GFP_KERNEL))
+		return -ENOMEM;
+
 	while ((cp = strpbrk(cp + 1, " :")))
 		ntokens++;
 
 	/* CPU:value pair */
-	if (!(ntokens % 2))
+	if (!(ntokens % 2)) {
+		free_cpumask_var(limit_mask);
 		return -EINVAL;
+	}
 
 	cp = buf;
-	cpumask_clear(limit_mask);
 	for (i = 0; i < ntokens; i += 2) {
-		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
+		if (sscanf(cp, "%u:%u", &cpu, &val) != 2) {
+			free_cpumask_var(limit_mask);
 			return -EINVAL;
-		if (cpu > (num_present_cpus() - 1))
+		}
+		if (cpu > (num_present_cpus() - 1)) {
+			free_cpumask_var(limit_mask);
 			return -EINVAL;
+		}
 
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, cpu);
 
@@ -181,7 +195,7 @@ static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
 			cpumask_clear_cpu(j, limit_mask);
 	}
 	put_online_cpus();
-#endif
+	free_cpumask_var(limit_mask);
 
 	return 0;
 }

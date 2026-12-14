@@ -334,7 +334,8 @@ int update_devfreq(struct devfreq *devfreq)
 	 * min_freq
 	 */
 	max_freq = MIN(devfreq->scaling_max_freq, devfreq->max_freq);
-	min_freq = MAX(devfreq->scaling_min_freq, devfreq->min_freq);
+	min_freq = MAX(MAX(devfreq->scaling_min_freq, devfreq->min_freq),
+		       devfreq->ib_min_freq);
 
 	if (freq < min_freq) {
 		freq = min_freq;
@@ -848,6 +849,33 @@ struct devfreq *devfreq_get_devfreq_by_phandle(struct device *dev, int index)
 }
 #endif /* CONFIG_OF */
 EXPORT_SYMBOL_GPL(devfreq_get_devfreq_by_phandle);
+
+int devfreq_set_ib_min_freq(const char *dev_name, unsigned long freq)
+{
+	struct devfreq *df = NULL, *tmp;
+	int err = -ENODEV;
+
+	if (!dev_name)
+		return -EINVAL;
+
+	mutex_lock(&devfreq_list_lock);
+	list_for_each_entry(tmp, &devfreq_list, node) {
+		if (!strcmp(dev_name(&tmp->dev), dev_name)) {
+			df = tmp;
+			break;
+		}
+	}
+	if (df) {
+		mutex_lock(&df->lock);
+		df->ib_min_freq = freq;
+		err = update_devfreq(df);
+		mutex_unlock(&df->lock);
+	}
+	mutex_unlock(&devfreq_list_lock);
+
+	return err;
+}
+EXPORT_SYMBOL_GPL(devfreq_set_ib_min_freq);
 
 /**
  * devm_devfreq_remove_device() - Resource-managed devfreq_remove_device()

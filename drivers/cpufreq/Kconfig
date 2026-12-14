@@ -279,6 +279,13 @@ config CPU_FREQ_MIN_PRIME
 
 endif
 
+config CPUFREQ_LIMIT
+	bool "Samsung CPUFreq Limit"
+	depends on CPU_FREQ
+	help
+	  Exposes /sys/devices/system/cpu/cpufreq_limit sysfs interface and
+	  aggregates frequency limits from HyPer and input_booster.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT

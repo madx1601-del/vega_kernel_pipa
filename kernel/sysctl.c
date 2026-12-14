@@ -2202,6 +2202,12 @@ static struct ctl_table vm_table[] = {
 		.extra2		= &one,
 	},
 #endif
+	{
+		.procname	= "kswapd_perftune_cpumask",
+		.maxlen		= 32,
+		.mode		= 0664,
+		.proc_handler	= kswapd_perftune_cpumask_handler,
+	},
 	{ }
 };
 

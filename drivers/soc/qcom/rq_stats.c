@@ -6,8 +6,10 @@
 #include <linux/init.h>
 #include <linux/cpu.h>
 #include <linux/kobject.h>
-#include <linux/sysfs.h>
+#include <linux/proc_fs.h>
 #include <linux/rq_stats.h>
+#include <linux/seq_file.h>
+#include <linux/sysfs.h>
 #include <linux/tick.h>
 
 #define MAX_LONG_SIZE 24
@@ -91,6 +93,27 @@ static void wakeup_user(void)
 	}
 }
 
+static int rq_stat_proc_show(struct seq_file *m, void *v)
+{
+	u64 diff = ktime_to_ns(ktime_get()) - rq_info.def_start_time;
+
+	do_div(diff, 1000 * 1000);
+	seq_printf(m, "%u %llu\n", num_online_cpus(), diff);
+	return 0;
+}
+
+static int rq_stat_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, rq_stat_proc_show, NULL);
+}
+
+static const struct file_operations rq_stat_proc_fops = {
+	.open		= rq_stat_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
 static int __init msm_rq_stats_init(void)
 {
 	int ret;
@@ -108,6 +131,7 @@ static int __init msm_rq_stats_init(void)
 	rq_info.def_timer_jiffies = DEFAULT_DEF_TIMER_JIFFIES;
 	rq_info.def_timer_last_jiffy = 0;
 	ret = init_rq_attribs();
+	proc_create("rq_stat", 0444, NULL, &rq_stat_proc_fops);
 	register_tick_sched_wakeup_callback(wakeup_user);
 
 	rq_info.init = 1;

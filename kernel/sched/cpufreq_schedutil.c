@@ -19,6 +19,10 @@ struct sugov_tunables {
 	unsigned int		rate_limit_us;
 	unsigned int		up_rate_limit_us;
 	unsigned int		down_rate_limit_us;
+	unsigned int		rtg_boost_freq;
+	unsigned int		pl;
+	unsigned int		up_delay_freq;
+	unsigned int		target_load_thresh;
 };
 
 struct sugov_policy {
@@ -665,14 +669,97 @@ down_rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t 
 	return count;
 }
 
+static ssize_t rtg_boost_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->rtg_boost_freq);
+}
+
+static ssize_t
+rtg_boost_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	tunables->rtg_boost_freq = val;
+	return count;
+}
+
+static ssize_t pl_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->pl);
+}
+
+static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	tunables->pl = !!val;
+	return count;
+}
+
+static ssize_t up_delay_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->up_delay_freq);
+}
+
+static ssize_t
+up_delay_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	tunables->up_delay_freq = val;
+	return count;
+}
+
+static ssize_t target_load_thresh_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->target_load_thresh);
+}
+
+static ssize_t
+target_load_thresh_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	tunables->target_load_thresh = val;
+	return count;
+}
+
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
 static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
+static struct governor_attr rtg_boost_freq = __ATTR_RW(rtg_boost_freq);
+static struct governor_attr pl = __ATTR_RW(pl);
+static struct governor_attr up_delay_freq = __ATTR_RW(up_delay_freq);
+static struct governor_attr target_load_thresh = __ATTR_RW(target_load_thresh);
 
 static struct attribute *sugov_attributes[] = {
 	&rate_limit_us.attr,
 	&up_rate_limit_us.attr,
 	&down_rate_limit_us.attr,
+	&rtg_boost_freq.attr,
+	&pl.attr,
+	&up_delay_freq.attr,
+	&target_load_thresh.attr,
 	NULL
 };
 

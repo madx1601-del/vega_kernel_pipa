@@ -1586,6 +1586,154 @@ static int comm_open(struct inode *inode, struct file *filp)
 	return single_open(filp, comm_show, inode);
 }
 
+static ssize_t proc_pid_sched_wake_up_idle_write(struct file *file,
+						 const char __user *buf,
+						 size_t count, loff_t *offset)
+{
+	struct task_struct *p;
+	int val, err;
+	char buffer[16];
+	size_t len = min(count, sizeof(buffer) - 1);
+
+	if (copy_from_user(buffer, buf, len))
+		return -EFAULT;
+	buffer[len] = '\0';
+	err = kstrtoint(strim(buffer), 10, &val);
+	if (err)
+		return err;
+
+	p = get_proc_task(file_inode(file));
+	if (!p)
+		return -ESRCH;
+	sched_set_wake_up_idle(p, val);
+	put_task_struct(p);
+	return count;
+}
+
+static int proc_pid_sched_wake_up_idle_seq_show(struct seq_file *m, void *v)
+{
+	struct task_struct *p = get_proc_task(m->private);
+
+	if (!p)
+		return -ESRCH;
+	seq_printf(m, "%u\n", sched_get_wake_up_idle(p));
+	put_task_struct(p);
+	return 0;
+}
+
+static int proc_pid_sched_wake_up_idle_seq_open(struct inode *inode,
+						struct file *filp)
+{
+	return single_open(filp, proc_pid_sched_wake_up_idle_seq_show, inode);
+}
+
+static const struct file_operations proc_pid_sched_wake_up_idle_ops = {
+	.open		= proc_pid_sched_wake_up_idle_seq_open,
+	.read		= seq_read,
+	.write		= proc_pid_sched_wake_up_idle_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+#ifdef CONFIG_SCHED_WALT
+static int proc_pid_sched_boost_show(struct seq_file *m, void *v)
+{
+	struct task_struct *p = get_proc_task(m->private);
+
+	if (!p)
+		return -ESRCH;
+	seq_printf(m, "%d\n", p->boost);
+	put_task_struct(p);
+	return 0;
+}
+
+static int proc_pid_sched_boost_open(struct inode *inode, struct file *filp)
+{
+	return single_open(filp, proc_pid_sched_boost_show, inode);
+}
+
+static ssize_t proc_pid_sched_boost_write(struct file *file,
+					  const char __user *buf,
+					  size_t count, loff_t *offset)
+{
+	struct task_struct *p;
+	int val, err;
+	char buffer[16];
+	size_t len = min(count, sizeof(buffer) - 1);
+
+	if (copy_from_user(buffer, buf, len))
+		return -EFAULT;
+	buffer[len] = '\0';
+	err = kstrtoint(strim(buffer), 10, &val);
+	if (err)
+		return err;
+
+	p = get_proc_task(file_inode(file));
+	if (!p)
+		return -ESRCH;
+	p->boost = val;
+	put_task_struct(p);
+	return count;
+}
+
+static const struct file_operations proc_pid_sched_boost_ops = {
+	.open		= proc_pid_sched_boost_open,
+	.read		= seq_read,
+	.write		= proc_pid_sched_boost_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int proc_pid_sched_low_latency_show(struct seq_file *m, void *v)
+{
+	struct task_struct *p = get_proc_task(m->private);
+
+	if (!p)
+		return -ESRCH;
+	seq_printf(m, "%d\n", p->low_latency);
+	put_task_struct(p);
+	return 0;
+}
+
+static int proc_pid_sched_low_latency_open(struct inode *inode,
+					   struct file *filp)
+{
+	return single_open(filp, proc_pid_sched_low_latency_show, inode);
+}
+
+static ssize_t proc_pid_sched_low_latency_write(struct file *file,
+						const char __user *buf,
+						size_t count, loff_t *offset)
+{
+	struct task_struct *p;
+	int val, err;
+	char buffer[16];
+	size_t len = min(count, sizeof(buffer) - 1);
+
+	if (copy_from_user(buffer, buf, len))
+		return -EFAULT;
+	buffer[len] = '\0';
+	err = kstrtoint(strim(buffer), 10, &val);
+	if (err)
+		return err;
+
+	p = get_proc_task(file_inode(file));
+	if (!p)
+		return -ESRCH;
+	p->low_latency = !!val;
+	put_task_struct(p);
+	return count;
+}
+
+static const struct file_operations proc_pid_sched_low_latency_ops = {
+	.open		= proc_pid_sched_low_latency_open,
+	.read		= seq_read,
+	.write		= proc_pid_sched_low_latency_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+#endif /* CONFIG_SCHED_WALT */
+
 static const struct file_operations proc_pid_set_comm_operations = {
 	.open		= comm_open,
 	.read		= seq_read,
@@ -3075,6 +3223,11 @@ static const struct pid_entry tgid_base_stuff[] = {
 	REG("autogroup",  S_IRUGO|S_IWUSR, proc_pid_sched_autogroup_operations),
 #endif
 	REG("comm",      S_IRUGO|S_IWUSR, proc_pid_set_comm_operations),
+	REG("sched_wake_up_idle", 0664, proc_pid_sched_wake_up_idle_ops),
+#ifdef CONFIG_SCHED_WALT
+	REG("sched_boost", 0664, proc_pid_sched_boost_ops),
+	REG("sched_low_latency", 0664, proc_pid_sched_low_latency_ops),
+#endif
 #ifdef CONFIG_HAVE_ARCH_TRACEHOOK
 	ONE("syscall",    S_IRUSR, proc_pid_syscall),
 #endif
@@ -3474,6 +3627,11 @@ static const struct pid_entry tid_base_stuff[] = {
 	NOD("comm",      S_IFREG|S_IRUGO|S_IWUSR,
 			 &proc_tid_comm_inode_operations,
 			 &proc_pid_set_comm_operations, {}),
+	REG("sched_wake_up_idle", 0664, proc_pid_sched_wake_up_idle_ops),
+#ifdef CONFIG_SCHED_WALT
+	REG("sched_boost", 0664, proc_pid_sched_boost_ops),
+	REG("sched_low_latency", 0664, proc_pid_sched_low_latency_ops),
+#endif
 #ifdef CONFIG_HAVE_ARCH_TRACEHOOK
 	ONE("syscall",   S_IRUSR, proc_pid_syscall),
 #endif

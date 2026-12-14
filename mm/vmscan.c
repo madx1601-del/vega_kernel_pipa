@@ -50,6 +50,8 @@
 #include <linux/printk.h>
 #include <linux/dax.h>
 #include <linux/psi.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -4470,3 +4472,130 @@ void check_move_unevictable_pages(struct page **pages, int nr_pages)
 	}
 }
 #endif /* CONFIG_SHMEM */
+
+static unsigned int vmscan_am_app_launch;
+static unsigned int vmscan_mem_boost_mode;
+static unsigned int vmscan_mem_boost_mode_kswapd;
+static unsigned int vmscan_mem_boost_mode_system;
+
+#define VMSCAN_UINT_ATTR(_var, _cname, _sysname)				\
+static ssize_t _cname##_show(struct kobject *kobj,			\
+			     struct kobj_attribute *attr, char *buf)	\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(_var));	\
+}									\
+static ssize_t _cname##_store(struct kobject *kobj,			\
+			      struct kobj_attribute *attr,		\
+			      const char *buf, size_t count)		\
+{									\
+	unsigned int val;						\
+	if (kstrtouint(buf, 0, &val))					\
+		return -EINVAL;						\
+	WRITE_ONCE(_var, val);						\
+	return count;							\
+}									\
+static struct kobj_attribute _cname##_attr =				\
+	__ATTR(_sysname, 0664, _cname##_show, _cname##_store)
+
+VMSCAN_UINT_ATTR(vmscan_am_app_launch, vmscan_am_app_launch, am_app_launch);
+VMSCAN_UINT_ATTR(vmscan_mem_boost_mode, vmscan_mem_boost_mode, mem_boost_mode);
+VMSCAN_UINT_ATTR(vmscan_mem_boost_mode_kswapd, vmscan_mem_boost_mode_kswapd,
+		 mem_boost_mode_kswapd);
+VMSCAN_UINT_ATTR(vmscan_mem_boost_mode_system, vmscan_mem_boost_mode_system,
+		 mem_boost_mode_system);
+VMSCAN_UINT_ATTR(vmscan_mem_boost_mode, sec_mm_mem_boost_mode, mem_boost_mode);
+
+static struct attribute *vmscan_sysfs_attrs[] = {
+	&vmscan_am_app_launch_attr.attr,
+	&vmscan_mem_boost_mode_attr.attr,
+	&vmscan_mem_boost_mode_kswapd_attr.attr,
+	&vmscan_mem_boost_mode_system_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group vmscan_sysfs_group = {
+	.attrs = vmscan_sysfs_attrs,
+};
+
+static struct attribute *sec_mm_sysfs_attrs[] = {
+	&sec_mm_mem_boost_mode_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group sec_mm_sysfs_group = {
+	.attrs = sec_mm_sysfs_attrs,
+};
+
+static DEFINE_MUTEX(kswapd_cpumask_lock);
+static char kswapd_perftune_cpumask_str[32] = "ff";
+
+int kswapd_perftune_cpumask_handler(struct ctl_table *table, int write,
+				    void __user *buffer, size_t *lenp,
+				    loff_t *ppos)
+{
+	struct ctl_table tmp = {
+		.data = kswapd_perftune_cpumask_str,
+		.maxlen = sizeof(kswapd_perftune_cpumask_str),
+	};
+	cpumask_t mask;
+	char parsed[32];
+	int ret, nid;
+
+	mutex_lock(&kswapd_cpumask_lock);
+	ret = proc_dostring(&tmp, write, buffer, lenp, ppos);
+	if (ret || !write)
+		goto out;
+
+	strlcpy(parsed, strim(kswapd_perftune_cpumask_str), sizeof(parsed));
+	if (strchr(parsed, '-') || strchr(parsed, ','))
+		ret = cpulist_parse(parsed, &mask);
+	else
+		ret = cpumask_parse(parsed, &mask);
+
+	if (ret) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (cpumask_empty(&mask))
+		cpumask_copy(&mask, cpu_possible_mask);
+
+	for_each_online_node(nid) {
+		pg_data_t *pgdat = NODE_DATA(nid);
+
+		if (pgdat && pgdat->kswapd)
+			set_cpus_allowed_ptr(pgdat->kswapd, &mask);
+	}
+out:
+	mutex_unlock(&kswapd_cpumask_lock);
+	return ret;
+}
+
+static int __init sec_vmscan_sysfs_init(void)
+{
+	struct kobject *vmscan_kobj;
+	struct kobject *sec_mm_kobj;
+	int err = 0;
+
+	if (mm_kobj) {
+		vmscan_kobj = kobject_create_and_add("vmscan", mm_kobj);
+		if (vmscan_kobj)
+			err = sysfs_create_group(vmscan_kobj,
+						 &vmscan_sysfs_group);
+		if (err)
+			pr_warn("vmscan sysfs init failed: %d\n", err);
+	}
+
+	if (kernel_kobj) {
+		sec_mm_kobj = kobject_create_and_add("sec_mm", kernel_kobj);
+		if (sec_mm_kobj) {
+			err = sysfs_create_group(sec_mm_kobj,
+						 &sec_mm_sysfs_group);
+			if (err)
+				pr_warn("sec_mm sysfs init failed: %d\n", err);
+		}
+	}
+
+	return 0;
+}
+late_initcall(sec_vmscan_sysfs_init);

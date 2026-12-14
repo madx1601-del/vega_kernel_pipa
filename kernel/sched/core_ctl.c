@@ -48,6 +48,7 @@ struct cluster_data {
 	unsigned int boost;
 	struct kobject kobj;
 	unsigned int strict_nrrun;
+	unsigned int thermal_thresh_enable;
 };
 
 struct cpu_data {
@@ -406,8 +407,27 @@ core_ctl_attr_rw(nr_prev_assist_thresh);
 core_ctl_attr_ro(need_cpus);
 core_ctl_attr_ro(active_cpus);
 core_ctl_attr_ro(global_state);
+static ssize_t store_thermal_thresh_enable(struct cluster_data *state,
+					     const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+
+	state->thermal_thresh_enable = !!val;
+	return count;
+}
+
+static ssize_t show_thermal_thresh_enable(const struct cluster_data *state,
+					    char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%u\n", state->thermal_thresh_enable);
+}
+
 core_ctl_attr_rw(not_preferred);
 core_ctl_attr_rw(enable);
+core_ctl_attr_rw(thermal_thresh_enable);
 
 static struct attribute *default_attrs[] = {
 	&min_cpus.attr,
@@ -422,6 +442,7 @@ static struct attribute *default_attrs[] = {
 	&active_cpus.attr,
 	&global_state.attr,
 	&not_preferred.attr,
+	&thermal_thresh_enable.attr,
 	NULL
 };
 

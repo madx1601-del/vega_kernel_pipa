@@ -76,6 +76,71 @@ And public attribution of xiaomi platforms(like pipa and so and)
 		pinctrl-names = "default";
 		pinctrl-0 = <&display_panel_enn_default>;
 	};
+
+	input_booster {
+		status = "okay";
+		compatible = "input_booster";
+		max_resource_count = "4";
+		max_cluster_count = "3";
+		cpu_cluster_policy = "7,4,0";
+
+		booster_0 {
+			booster,label = "input_booster";
+			booster,mode = "0";
+
+			booster_key_touch {
+				input_booster,label = "touch";
+				input_booster,type = <0x02>;
+				input_booster,head_time = <200>;
+				input_booster,tail_time = <300>;
+
+				resource_root {
+					compatible = "resource";
+					resource_0 {
+						resource,label = "CPU";
+						resource,id = "0";
+						resource,value = <1171200 998400>;
+					};
+					resource_1 {
+						resource,label = "DDR";
+						resource,id = "1";
+						resource,value = <1017 1017>;
+					};
+					resource_2 {
+						resource,label = "HMP";
+						resource,id = "2";
+						resource,value = <2 2>;
+					};
+					resource_3 {
+						resource,label = "LPM";
+						resource,id = "3";
+						resource,value = <5 5>;
+					};
+				};
+			};
+
+			booster_key_multitouch {
+				input_booster,label = "multitouch";
+				input_booster,type = <0x03>;
+				input_booster,head_time = <200>;
+				input_booster,tail_time = <800>;
+
+				resource_root {
+					compatible = "resource";
+					resource_0 {
+						resource,label = "CPU";
+						resource,id = "0";
+						resource,value = <1977600 1363200>;
+					};
+					resource_2 {
+						resource,label = "HMP";
+						resource,id = "2";
+						resource,value = <2 2>;
+					};
+				};
+			};
+		};
+	};
 };
 
 &L4C {

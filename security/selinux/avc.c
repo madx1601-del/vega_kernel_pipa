@@ -30,6 +30,11 @@
 #include <linux/audit.h>
 #include <linux/ipv6.h>
 #include <net/ipv6.h>
+#ifdef CONFIG_PROC_AVC
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#endif
 #include "avc.h"
 #include "avc_ss.h"
 #include "classmap.h"
@@ -785,6 +790,10 @@ noinline int slow_avc_audit(struct selinux_state *state,
 
 	a->selinux_audit_data = &sad;
 
+#ifdef CONFIG_PROC_AVC
+	if (!result)
+		sec_proc_avc_record(state, ssid, tsid, tclass, audited, result);
+#endif
 	common_lsm_audit(a, avc_audit_pre_callback, avc_audit_post_callback);
 	return 0;
 }
@@ -1235,3 +1244,106 @@ void avc_disable(void)
 		/* kmem_cache_destroy(avc_node_cachep); */
 	}
 }
+
+#ifdef CONFIG_PROC_AVC
+#define PROC_AVC_BUF_SIZE	16384
+static DEFINE_SPINLOCK(proc_avc_lock);
+static char proc_avc_buf[PROC_AVC_BUF_SIZE];
+static size_t proc_avc_len;
+
+static void sec_proc_avc_record(struct selinux_state *state,
+				u32 ssid, u32 tsid, u16 tclass,
+				u32 audited, int result)
+{
+	char line[320];
+	char *scontext = NULL;
+	char *tcontext = NULL;
+	u32 slen = 0, tlen = 0;
+	const char *tclass_name = "unknown";
+	int n;
+	unsigned long flags;
+
+	if (tclass > 0 && tclass < ARRAY_SIZE(secclass_map))
+		tclass_name = secclass_map[tclass - 1].name;
+
+	if (security_sid_to_context(state, ssid, &scontext, &slen))
+		scontext = NULL;
+	if (security_sid_to_context(state, tsid, &tcontext, &tlen))
+		tcontext = NULL;
+
+	n = scnprintf(line, sizeof(line),
+		      "avc: denied (0x%x) scontext=%s tcontext=%s tclass=%s permissive=%u\n",
+		      audited,
+		      scontext ? scontext : "unknown",
+		      tcontext ? tcontext : "unknown",
+		      tclass_name,
+		      result ? 0 : 1);
+
+	kfree(scontext);
+	kfree(tcontext);
+
+	if (n <= 0)
+		return;
+
+	spin_lock_irqsave(&proc_avc_lock, flags);
+	if (n >= PROC_AVC_BUF_SIZE) {
+		memcpy(proc_avc_buf, line + n - (PROC_AVC_BUF_SIZE - 1),
+		       PROC_AVC_BUF_SIZE - 1);
+		proc_avc_len = PROC_AVC_BUF_SIZE - 1;
+	} else {
+		if (proc_avc_len + n >= PROC_AVC_BUF_SIZE) {
+			size_t drop = (proc_avc_len + n) -
+				      (PROC_AVC_BUF_SIZE - 1);
+			if (drop < proc_avc_len)
+				memmove(proc_avc_buf, proc_avc_buf + drop,
+					proc_avc_len - drop);
+			else
+				drop = proc_avc_len;
+			proc_avc_len -= drop;
+		}
+		memcpy(proc_avc_buf + proc_avc_len, line, n);
+		proc_avc_len += n;
+	}
+	proc_avc_buf[proc_avc_len] = '\0';
+	spin_unlock_irqrestore(&proc_avc_lock, flags);
+}
+
+static int proc_avc_msg_show(struct seq_file *m, void *v)
+{
+	unsigned long flags;
+	char *copy;
+	size_t len;
+
+	copy = kmalloc(PROC_AVC_BUF_SIZE, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&proc_avc_lock, flags);
+	len = proc_avc_len;
+	memcpy(copy, proc_avc_buf, len);
+	spin_unlock_irqrestore(&proc_avc_lock, flags);
+
+	seq_write(m, copy, len);
+	kfree(copy);
+	return 0;
+}
+
+static int proc_avc_msg_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, proc_avc_msg_show, NULL);
+}
+
+static const struct file_operations proc_avc_msg_fops = {
+	.open		= proc_avc_msg_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init proc_avc_init(void)
+{
+	proc_create("avc_msg", 0444, NULL, &proc_avc_msg_fops);
+	return 0;
+}
+fs_initcall(proc_avc_init);
+#endif

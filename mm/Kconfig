@@ -842,3 +842,10 @@ config FORCE_ALLOC_FROM_DMA_ZONE
 config VMSTAT_INTERVAL
 	int "Default interval in seconds to update vmstat"
 	default 20
+
+config SAMSUNG_LMKD_DEBUG
+	bool "Samsung /proc/lmkd_debug OOM/LMKD counters"
+	depends on PROC_FS
+	default n
+	help
+	  Exposes /proc/lmkd_debug/lmkd_count and lmkd_cricount.

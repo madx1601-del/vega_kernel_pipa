@@ -696,3 +696,22 @@ config GPIO_TESTING_MODE
 	default n
 	help
 	  Enable driver for a simple testing mode detection
+
+config KPERFMON
+	bool "Samsung kperfmon performance log buffer"
+	default n
+	help
+	  Exposes /proc/kperfmon and /proc/perf_reserve for One UI PerfMon/HyPer.
+
+config PROC_FSLOG
+	bool "Samsung proc fslog diagnostic ring buffers"
+	default n
+	help
+	  Exposes /proc/fslog/{dlog_mm,dlog_efs,dlog_rmdir,dlog_etc,stlog}.
+
+config SEC_DISPLAYPORT
+	bool "Samsung DeX DisplayPort sysfs (/sys/class/dp_sec/*)"
+	depends on DRM_MSM
+	default n
+	help
+	  Exposes /sys/class/dp_sec/{dex,dex_ver,monitor_info,dp_error_info,dp_sbu_sw_sel}.

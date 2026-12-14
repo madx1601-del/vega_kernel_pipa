@@ -197,6 +197,13 @@ config INPUT_KEYCOMBO
 	---help---
 	  Say Y here if you want to take action when some keys are pressed;
 
+config INPUT_BOOSTER
+	bool "Samsung Input Booster"
+	depends on INPUT && CPUFREQ_LIMIT && PM_DEVFREQ
+	help
+	  Boosts CPU, DDR bandwidth, scheduler boost, and LPM latency directly
+	  from evdev input callbacks using Samsung /sys/class/input_booster.
+
 comment "Input Device Drivers"
 
 source "drivers/input/keyboard/Kconfig"

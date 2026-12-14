@@ -654,16 +654,6 @@ config FORCE_FAST_CHARGE
 	help
 	  This allows users to override default charge rate for USB
 
-config METIS_DRIVER
-	bool "Qualcomm SM8250 /dev/metis Interoperability Driver"
-	depends on CPU_FREQ
-	default y
-	help
-	  Say Y here to enable support for the /dev/metis interoperability
-	  character device, providing task priority boosting, CPU cluster
-	  frequency-floor control, latency group management, and SurfaceFlinger
-	  token dispatch on Qualcomm SM8250 platforms (Xiaomi Pad 6 / pipa).
-
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

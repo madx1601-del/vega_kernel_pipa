@@ -381,7 +381,6 @@ int kernfs_remove_by_name_ns(struct kernfs_node *parent, const char *name,
 int kernfs_rename_ns(struct kernfs_node *kn, struct kernfs_node *new_parent,
 		     const char *new_name, const void *new_ns);
 int kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr);
-void kernfs_set_dir_system_gid(struct kernfs_node *parent);
 __poll_t kernfs_generic_poll(struct kernfs_open_file *of,
 			     struct poll_table_struct *pt);
 void kernfs_notify(struct kernfs_node *kn);
@@ -491,8 +490,6 @@ static inline int kernfs_rename_ns(struct kernfs_node *kn,
 static inline int kernfs_setattr(struct kernfs_node *kn,
 				 const struct iattr *iattr)
 { return -ENOSYS; }
-
-static inline void kernfs_set_dir_system_gid(struct kernfs_node *parent) { }
 
 static inline void kernfs_notify(struct kernfs_node *kn) { }
 

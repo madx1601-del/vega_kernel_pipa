@@ -2,7 +2,7 @@
 /*
  * techpack/display/msm/dp/secdp_sysfs.c
  *
- * Samsung DeX DisplayPort sysfs compatibility (/sys/class/dp_sec/*)
+ * Samsung DeX DisplayPort sysfs compatibility (/sys/class/dp_sec/)
  * bridged cleanly onto QCOM msm-dp-display.
  */
 

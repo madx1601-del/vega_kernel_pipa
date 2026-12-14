@@ -711,7 +711,6 @@ config PROC_FSLOG
 
 config SEC_DISPLAYPORT
 	bool "Samsung DeX DisplayPort sysfs (/sys/class/dp_sec/*)"
-	depends on DRM_MSM
 	default n
 	help
 	  Exposes /sys/class/dp_sec/{dex,dex_ver,monitor_info,dp_error_info,dp_sbu_sw_sel}.

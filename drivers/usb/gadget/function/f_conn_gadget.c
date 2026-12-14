@@ -502,6 +502,52 @@ static ssize_t bInterfaceProtocol_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(bInterfaceProtocol);
 
+static ssize_t usb_buffer_size_show(struct device *dev,
+				    struct device_attribute *attr,
+				    char *buf)
+{
+	/* ss_conn_daemon2 parses usb_buffer_size in KB (size * 1024 - 1) */
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 CONN_GADGET_BULK_BUFFER_SIZE / 1024);
+}
+static DEVICE_ATTR_RO(usb_buffer_size);
+
+static ssize_t in_max_packet_size_show(struct device *dev,
+				       struct device_attribute *attr,
+				       char *buf)
+{
+	struct conn_gadget_dev *cdev = _conn_gadget_dev;
+	int maxp = (cdev && cdev->ep_in && cdev->ep_in->desc) ?
+		   usb_endpoint_maxp(cdev->ep_in->desc) : 512;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", maxp);
+}
+static DEVICE_ATTR_RO(in_max_packet_size);
+
+static ssize_t out_max_packet_size_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct conn_gadget_dev *cdev = _conn_gadget_dev;
+	int maxp = (cdev && cdev->ep_out && cdev->ep_out->desc) ?
+		   usb_endpoint_maxp(cdev->ep_out->desc) : 512;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", maxp);
+}
+static DEVICE_ATTR_RO(out_max_packet_size);
+
+static struct attribute *conn_gadget_attrs[] = {
+	&dev_attr_bInterfaceProtocol.attr,
+	&dev_attr_usb_buffer_size.attr,
+	&dev_attr_in_max_packet_size.attr,
+	&dev_attr_out_max_packet_size.attr,
+	NULL,
+};
+
+static const struct attribute_group conn_gadget_attr_group = {
+	.attrs = conn_gadget_attrs,
+};
+
 static int conn_gadget_function_bind(struct usb_configuration *c,
 				     struct usb_function *f)
 {
@@ -686,8 +732,8 @@ static void conn_gadget_free_inst(struct usb_function_instance *fi)
 
 	if (dev) {
 		if (dev->sysfs_dev && !IS_ERR(dev->sysfs_dev)) {
-			device_remove_file(dev->sysfs_dev,
-					   &dev_attr_bInterfaceProtocol);
+			sysfs_remove_group(&dev->sysfs_dev->kobj,
+					   &conn_gadget_attr_group);
 			device_unregister(dev->sysfs_dev);
 		}
 		misc_deregister(&conn_gadget_device);
@@ -731,11 +777,13 @@ static struct usb_function_instance *conn_gadget_alloc_inst(void)
 	}
 
 	dev->sysfs_dev = create_function_device("f_conn_gadget");
-	if (!IS_ERR_OR_NULL(dev->sysfs_dev))
-		device_create_file(dev->sysfs_dev,
-				   &dev_attr_bInterfaceProtocol);
-	else
+	if (!IS_ERR_OR_NULL(dev->sysfs_dev)) {
+		if (sysfs_create_group(&dev->sysfs_dev->kobj,
+				       &conn_gadget_attr_group))
+			pr_warn("conn_gadget: failed to create sysfs group\n");
+	} else {
 		dev->sysfs_dev = NULL;
+	}
 
 	_conn_gadget_dev = dev;
 	ci->dev = dev;

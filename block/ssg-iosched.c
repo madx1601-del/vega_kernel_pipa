@@ -17,7 +17,7 @@
 #include <linux/spinlock.h>
 
 #include "blk.h"
-#include "blk-cgroup.h"
+#include <linux/blk-cgroup.h>
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 

@@ -850,17 +850,17 @@ struct devfreq *devfreq_get_devfreq_by_phandle(struct device *dev, int index)
 #endif /* CONFIG_OF */
 EXPORT_SYMBOL_GPL(devfreq_get_devfreq_by_phandle);
 
-int devfreq_set_ib_min_freq(const char *dev_name, unsigned long freq)
+int devfreq_set_ib_min_freq(const char *target_name, unsigned long freq)
 {
 	struct devfreq *df = NULL, *tmp;
 	int err = -ENODEV;
 
-	if (!dev_name)
+	if (!target_name)
 		return -EINVAL;
 
 	mutex_lock(&devfreq_list_lock);
 	list_for_each_entry(tmp, &devfreq_list, node) {
-		if (!strcmp(dev_name(&tmp->dev), dev_name)) {
+		if (!strcmp(dev_name(&tmp->dev), target_name)) {
 			df = tmp;
 			break;
 		}

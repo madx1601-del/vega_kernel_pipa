@@ -238,7 +238,7 @@ extern void devm_devfreq_unregister_notifier(struct device *dev,
 				unsigned int list);
 extern struct devfreq *devfreq_get_devfreq_by_phandle(struct device *dev,
 						int index);
-extern int devfreq_set_ib_min_freq(const char *dev_name, unsigned long freq);
+extern int devfreq_set_ib_min_freq(const char *target_name, unsigned long freq);
 
 #if IS_ENABLED(CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND)
 /**

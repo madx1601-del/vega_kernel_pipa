@@ -20,6 +20,65 @@
 #include "sched.h"
 #include "walt.h"
 
+static DEFINE_MUTEX(core_ctl_isolate_lock);
+
+static int sched_isolate_count(const cpumask_t *mask, bool include_offline)
+{
+	int cpu, count = 0;
+
+	for_each_cpu(cpu, mask) {
+		if (cpu_isolated(cpu) || (include_offline && !cpu_online(cpu)))
+			count++;
+	}
+	return count;
+}
+
+static int sched_isolate_cpu(int cpu)
+{
+	int ret = 0;
+
+	if (cpu < 0 || cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	get_online_cpus();
+	mutex_lock(&core_ctl_isolate_lock);
+	if (!cpu_online(cpu) || cpu_isolated(cpu)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	cpumask_set_cpu(cpu, &__cpu_isolated_mask);
+out:
+	mutex_unlock(&core_ctl_isolate_lock);
+	put_online_cpus();
+	return ret;
+}
+
+static int sched_unisolate_cpu(int cpu)
+{
+	int ret = 0;
+
+	if (cpu < 0 || cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	get_online_cpus();
+	mutex_lock(&core_ctl_isolate_lock);
+	if (!cpu_isolated(cpu)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	cpumask_clear_cpu(cpu, &__cpu_isolated_mask);
+out:
+	mutex_unlock(&core_ctl_isolate_lock);
+	put_online_cpus();
+	return ret;
+}
+
+static void sched_unisolate_cpu_unlocked(int cpu)
+{
+	if (cpu >= 0 && cpu < nr_cpu_ids)
+		cpumask_clear_cpu(cpu, &__cpu_isolated_mask);
+}
+
 struct cluster_data {
 	bool inited;
 	unsigned int min_cpus;

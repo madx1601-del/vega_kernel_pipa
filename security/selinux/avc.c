@@ -34,6 +34,9 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+static void sec_proc_avc_record(struct selinux_state *state,
+				u32 ssid, u32 tsid, u16 tclass,
+				u32 audited, int result);
 #endif
 #include "avc.h"
 #include "avc_ss.h"

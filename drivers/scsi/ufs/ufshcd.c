@@ -11213,10 +11213,9 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
 	}
 
 	/*
-	 * Do not use blk-mq at this time because blk-mq does not support
-	 * runtime pm.
+	 * Use blk-mq inherited from scsi_alloc_host() (CONFIG_SCSI_MQ_DEFAULT)
+	 * now that block-layer blk-mq runtime PM is backported.
 	 */
-	host->use_blk_mq = false;
 
 	hba = shost_priv(host);
 	hba->host = host;

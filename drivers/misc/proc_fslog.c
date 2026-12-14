@@ -18,11 +18,11 @@ static int fslog_open(struct inode *inode, struct file *file)
 	return single_open(file, fslog_empty_show, NULL);
 }
 
-static const struct file_operations fslog_fops = {
-	.open		= fslog_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
+static const struct proc_ops fslog_fops = {
+	.proc_open	= fslog_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
 };
 
 static int __init proc_fslog_init(void)

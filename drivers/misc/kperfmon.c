@@ -104,10 +104,10 @@ static ssize_t kperfmon_write(struct file *file, const char __user *buf,
 	return count;
 }
 
-static const struct file_operations kperfmon_fops = {
-	.read	= kperfmon_read,
-	.write	= kperfmon_write,
-	.llseek	= default_llseek,
+static const struct proc_ops kperfmon_fops = {
+	.proc_read	= kperfmon_read,
+	.proc_write	= kperfmon_write,
+	.proc_lseek	= default_llseek,
 };
 
 static int perf_reserve_show(struct seq_file *m, void *v)
@@ -121,11 +121,11 @@ static int perf_reserve_open(struct inode *inode, struct file *file)
 	return single_open(file, perf_reserve_show, NULL);
 }
 
-static const struct file_operations perf_reserve_fops = {
-	.open		= perf_reserve_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
+static const struct proc_ops perf_reserve_fops = {
+	.proc_open	= perf_reserve_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
 };
 
 static int __init kperfmon_init(void)

@@ -1333,11 +1333,11 @@ static int proc_avc_msg_open(struct inode *inode, struct file *file)
 	return single_open(file, proc_avc_msg_show, NULL);
 }
 
-static const struct file_operations proc_avc_msg_fops = {
-	.open		= proc_avc_msg_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
+static const struct proc_ops proc_avc_msg_fops = {
+	.proc_open	= proc_avc_msg_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
 };
 
 static int __init proc_avc_init(void)

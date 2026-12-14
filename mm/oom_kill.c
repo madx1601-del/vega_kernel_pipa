@@ -1273,11 +1273,11 @@ static int lmkd_count_open(struct inode *inode, struct file *file)
 	return single_open(file, lmkd_count_show, NULL);
 }
 
-static const struct file_operations lmkd_count_fops = {
-	.open		= lmkd_count_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
+static const struct proc_ops lmkd_count_fops = {
+	.proc_open	= lmkd_count_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
 };
 
 static int lmkd_cricount_show(struct seq_file *m, void *v)
@@ -1291,11 +1291,11 @@ static int lmkd_cricount_open(struct inode *inode, struct file *file)
 	return single_open(file, lmkd_cricount_show, NULL);
 }
 
-static const struct file_operations lmkd_cricount_fops = {
-	.open		= lmkd_cricount_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
+static const struct proc_ops lmkd_cricount_fops = {
+	.proc_open	= lmkd_cricount_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
 };
 
 static int __init sec_lmkd_debug_init(void)

@@ -25,6 +25,7 @@
 #include <linux/pm_qos.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
@@ -52,6 +53,10 @@ struct ib_device_cfg {
 	u32 tail_vals[IB_MAX_RES];
 	struct delayed_work head_work;
 	struct delayed_work tail_work;
+	struct work_struct trigger_work;
+	spinlock_t pending_lock;
+	enum ib_event_state pending_state;
+	bool has_pending;
 	bool active;
 	struct mutex lock;
 };
@@ -72,6 +77,7 @@ static unsigned long ib_slot_mask;
 
 static struct ib_device_cfg ib_devices[IB_MAX_DEVICE];
 static DEFINE_MUTEX(ib_hw_lock);
+static DEFINE_SPINLOCK(ib_input_lock);
 
 /* Defined in kernel/sched/boost.c when CONFIG_SCHED_WALT=y */
 extern int sched_set_boost(int type);
@@ -151,19 +157,20 @@ static void ib_tail_work_fn(struct work_struct *work)
 
 	mutex_lock(&cfg->lock);
 	cfg->active = false;
-	mutex_unlock(&cfg->lock);
 	ib_release_all();
+	mutex_unlock(&cfg->lock);
 }
 
 static void ib_trigger_device(enum ib_device_type type, enum ib_event_state state)
 {
 	struct ib_device_cfg *cfg;
 
-	if (!ib_enable_event || ib_mode_state == 1 || type >= IB_MAX_DEVICE)
+	if (!READ_ONCE(ib_enable_event) || READ_ONCE(ib_mode_state) == 1 ||
+	    type >= IB_MAX_DEVICE)
 		return;
 
 	cfg = &ib_devices[type];
-	if (!cfg->label || !cfg->level)
+	if (!cfg->label || !READ_ONCE(cfg->level))
 		return;
 
 	if (state == IB_PRESS) {
@@ -171,6 +178,12 @@ static void ib_trigger_device(enum ib_device_type type, enum ib_event_state stat
 		cancel_delayed_work(&cfg->tail_work);
 
 		mutex_lock(&cfg->lock);
+		if (!READ_ONCE(ib_enable_event) || READ_ONCE(ib_mode_state) == 1) {
+			cfg->active = false;
+			ib_release_all();
+			mutex_unlock(&cfg->lock);
+			return;
+		}
 		cfg->active = true;
 		if (cfg->head_time_ms > 0) {
 			ib_apply_resources(cfg->head_vals);
@@ -188,7 +201,8 @@ static void ib_trigger_device(enum ib_device_type type, enum ib_event_state stat
 		cancel_delayed_work(&cfg->head_work);
 		cancel_delayed_work(&cfg->tail_work);
 		mutex_lock(&cfg->lock);
-		if (cfg->active && cfg->tail_time_ms > 0) {
+		if (cfg->active && cfg->tail_time_ms > 0 &&
+		    READ_ONCE(ib_enable_event) && READ_ONCE(ib_mode_state) != 1) {
 			ib_apply_resources(cfg->tail_vals);
 			queue_delayed_work(ib_wq, &cfg->tail_work,
 					   msecs_to_jiffies(cfg->tail_time_ms));
@@ -200,62 +214,145 @@ static void ib_trigger_device(enum ib_device_type type, enum ib_event_state stat
 	}
 }
 
+static void ib_trigger_work_fn(struct work_struct *work)
+{
+	struct ib_device_cfg *cfg =
+		container_of(work, struct ib_device_cfg, trigger_work);
+	enum ib_event_state state;
+	unsigned long flags;
+	bool run;
+
+	spin_lock_irqsave(&cfg->pending_lock, flags);
+	run = cfg->has_pending;
+	state = cfg->pending_state;
+	cfg->has_pending = false;
+	spin_unlock_irqrestore(&cfg->pending_lock, flags);
+
+	if (run)
+		ib_trigger_device(cfg->type, state);
+}
+
+static void ib_schedule_trigger(enum ib_device_type type,
+				enum ib_event_state state)
+{
+	struct ib_device_cfg *cfg;
+	unsigned long flags;
+
+	if (!READ_ONCE(ib_enable_event) || READ_ONCE(ib_mode_state) == 1 ||
+	    type >= IB_MAX_DEVICE || !ib_wq)
+		return;
+
+	cfg = &ib_devices[type];
+	if (!cfg->label || !READ_ONCE(cfg->level))
+		return;
+
+	spin_lock_irqsave(&cfg->pending_lock, flags);
+	cfg->pending_state = state;
+	cfg->has_pending = true;
+	spin_unlock_irqrestore(&cfg->pending_lock, flags);
+
+	queue_work(ib_wq, &cfg->trigger_work);
+}
+
+static void ib_cancel_and_release_all(void)
+{
+	int i;
+
+	for (i = 0; i < IB_MAX_DEVICE; i++) {
+		cancel_work_sync(&ib_devices[i].trigger_work);
+		cancel_delayed_work_sync(&ib_devices[i].head_work);
+		cancel_delayed_work_sync(&ib_devices[i].tail_work);
+		mutex_lock(&ib_devices[i].lock);
+		ib_devices[i].active = false;
+		mutex_unlock(&ib_devices[i].lock);
+	}
+	ib_release_all();
+}
+
 static void ib_input_event(struct input_handle *handle,
 			   unsigned int type, unsigned int code, int value)
 {
-	if (!ib_enable_event || ib_mode_state == 1)
+	unsigned long flags;
+
+	if (!READ_ONCE(ib_enable_event) || READ_ONCE(ib_mode_state) == 1)
 		return;
 
 	if (type == EV_ABS) {
 		if (code == ABS_MT_SLOT && value >= 0 && value < IB_MAX_SLOTS) {
+			spin_lock_irqsave(&ib_input_lock, flags);
 			ib_mt_slots = value;
+			spin_unlock_irqrestore(&ib_input_lock, flags);
 		} else if (code == ABS_MT_TRACKING_ID) {
-			int prev_cnt = hweight_long(ib_slot_mask);
+			int prev_cnt, curr_cnt;
+			bool mt_press = false, mt_rel = false;
+			bool touch_press = false, touch_rel = false;
 
+			spin_lock_irqsave(&ib_input_lock, flags);
+			prev_cnt = hweight_long(ib_slot_mask);
 			if (value >= 0)
 				__set_bit(ib_mt_slots, &ib_slot_mask);
 			else
 				__clear_bit(ib_mt_slots, &ib_slot_mask);
+			curr_cnt = hweight_long(ib_slot_mask);
 
-			if (hweight_long(ib_slot_mask) >= 2 && prev_cnt < 2)
-				ib_trigger_device(IB_MULTITOUCH, IB_PRESS);
-			else if (hweight_long(ib_slot_mask) < 2 && prev_cnt >= 2)
-				ib_trigger_device(IB_MULTITOUCH, IB_RELEASE);
+			if (curr_cnt >= 2 && prev_cnt < 2)
+				mt_press = true;
+			else if (curr_cnt < 2 && prev_cnt >= 2)
+				mt_rel = true;
 
 			if (!ib_slot_mask && ib_touch_down) {
 				ib_touch_down = false;
-				ib_trigger_device(IB_TOUCH, IB_RELEASE);
+				touch_rel = true;
 			} else if (ib_slot_mask && !ib_touch_down) {
 				ib_touch_down = true;
-				ib_trigger_device(IB_TOUCH, IB_PRESS);
+				touch_press = true;
 			}
+			spin_unlock_irqrestore(&ib_input_lock, flags);
+
+			if (mt_press)
+				ib_schedule_trigger(IB_MULTITOUCH, IB_PRESS);
+			else if (mt_rel)
+				ib_schedule_trigger(IB_MULTITOUCH, IB_RELEASE);
+
+			if (touch_rel)
+				ib_schedule_trigger(IB_TOUCH, IB_RELEASE);
+			else if (touch_press)
+				ib_schedule_trigger(IB_TOUCH, IB_PRESS);
 		} else if (code == ABS_DISTANCE && value > 0) {
-			ib_trigger_device(IB_HOVER, IB_PRESS);
+			ib_schedule_trigger(IB_HOVER, IB_PRESS);
 		}
 	} else if (type == EV_KEY) {
 		if (code == BTN_TOUCH) {
 			bool down = value != 0;
+			bool touch_press = false, touch_rel = false;
 
+			spin_lock_irqsave(&ib_input_lock, flags);
 			if (down && !ib_touch_down) {
 				ib_touch_down = true;
-				ib_trigger_device(IB_TOUCH, IB_PRESS);
+				touch_press = true;
 			} else if (!down && ib_touch_down) {
 				ib_touch_down = false;
 				ib_slot_mask = 0;
-				ib_trigger_device(IB_TOUCH, IB_RELEASE);
+				touch_rel = true;
 			}
+			spin_unlock_irqrestore(&ib_input_lock, flags);
+
+			if (touch_press)
+				ib_schedule_trigger(IB_TOUCH, IB_PRESS);
+			else if (touch_rel)
+				ib_schedule_trigger(IB_TOUCH, IB_RELEASE);
 		} else if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE) {
-			ib_trigger_device(IB_MOUSE, value ? IB_PRESS : IB_RELEASE);
+			ib_schedule_trigger(IB_MOUSE, value ? IB_PRESS : IB_RELEASE);
 		} else if (value == 1) {
 			if (code == KEY_VOLUMEDOWN || code == KEY_VOLUMEUP ||
 			    code == KEY_POWER || code == KEY_HOME ||
 			    code == KEY_BACK)
-				ib_trigger_device(IB_KEY, IB_PRESS);
+				ib_schedule_trigger(IB_KEY, IB_PRESS);
 			else
-				ib_trigger_device(IB_KEYBOARD, IB_PRESS);
+				ib_schedule_trigger(IB_KEYBOARD, IB_PRESS);
 		}
 	} else if (type == EV_REL && code == REL_WHEEL && value != 0) {
-		ib_trigger_device(IB_MOUSE_WHEEL, IB_PRESS);
+		ib_schedule_trigger(IB_MOUSE_WHEEL, IB_PRESS);
 	}
 }
 
@@ -336,9 +433,9 @@ static ssize_t enable_event_store(struct class *c, struct class_attribute *attr,
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	ib_enable_event = !!val;
-	if (!ib_enable_event)
-		ib_release_all();
+	WRITE_ONCE(ib_enable_event, !!val);
+	if (!val)
+		ib_cancel_and_release_all();
 	return count;
 }
 
@@ -367,9 +464,9 @@ static ssize_t ib_mode_state_store(struct class *c, struct class_attribute *attr
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	ib_mode_state = val;
-	if (ib_mode_state == 1)
-		ib_release_all();
+	WRITE_ONCE(ib_mode_state, val);
+	if (val == 1)
+		ib_cancel_and_release_all();
 	return count;
 }
 
@@ -633,7 +730,10 @@ static int __init input_booster_init(void)
 		struct ib_device_cfg *cfg = &ib_devices[i];
 		struct device *dev;
 
+		cfg->type = i;
 		mutex_init(&cfg->lock);
+		spin_lock_init(&cfg->pending_lock);
+		INIT_WORK(&cfg->trigger_work, ib_trigger_work_fn);
 		INIT_DELAYED_WORK(&cfg->head_work, ib_head_work_fn);
 		INIT_DELAYED_WORK(&cfg->tail_work, ib_tail_work_fn);
 

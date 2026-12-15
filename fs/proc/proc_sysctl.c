@@ -15,6 +15,7 @@
 #include <linux/uio.h>
 #include <linux/module.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/swap.h>
 #include "internal.h"
 
 static const struct dentry_operations proc_sys_dentry_operations;
@@ -61,6 +62,36 @@ static struct ctl_table root_table[] = {
 	},
 	{ }
 };
+static void default_ctl_set_ownership(struct ctl_table_header *head,
+				      struct ctl_table *table,
+				      kuid_t *uid, kgid_t *gid)
+{
+	if (table && table->proc_handler == kswapd_perftune_cpumask_handler) {
+		*uid = KUIDT_INIT(1000);
+		*gid = KGIDT_INIT(1000);
+		return;
+	}
+	*uid = GLOBAL_ROOT_UID;
+	*gid = GLOBAL_ROOT_GID;
+}
+
+static int default_ctl_permissions(struct ctl_table_header *head,
+				   struct ctl_table *table)
+{
+	/*
+	 * Grant Android AID_SYSTEM (1000) owner/group access to
+	 * /proc/sys/vm/kswapd_perftune_cpumask without opening world write.
+	 */
+	if (table && table->proc_handler == kswapd_perftune_cpumask_handler &&
+	    (uid_eq(current_euid(), KUIDT_INIT(1000)) ||
+	     in_egroup_p(KGIDT_INIT(1000)))) {
+		int mode = (table->mode >> 6) & 7;
+
+		return (mode << 6) | (mode << 3) | mode;
+	}
+	return table->mode;
+}
+
 static struct ctl_table_root sysctl_table_root = {
 	.default_set.dir.header = {
 		{{.count = 1,
@@ -70,6 +101,8 @@ static struct ctl_table_root sysctl_table_root = {
 		.root = &sysctl_table_root,
 		.set = &sysctl_table_root.default_set,
 	},
+	.set_ownership = default_ctl_set_ownership,
+	.permissions = default_ctl_permissions,
 };
 
 static DEFINE_SPINLOCK(sysctl_lock);

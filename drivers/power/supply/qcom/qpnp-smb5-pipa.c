@@ -3071,6 +3071,8 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_STEP_VFLOAT_INDEX,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_SMART_BATTERY,
+	POWER_SUPPLY_PROP_SIOP_LEVEL,
+	POWER_SUPPLY_PROP_SIOP_EVENT,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -3258,6 +3260,12 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_SMART_BATTERY:
 		val->intval = chg->smartBatVal;
 		break;
+	case POWER_SUPPLY_PROP_SIOP_LEVEL:
+		rc = smblib_get_prop_siop_level(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_SIOP_EVENT:
+		val->intval = chg->siop_event;
+		break;
 	default:
 		pr_err("batt power supply prop %d not supported\n", psp);
 		return -EINVAL;
@@ -3397,6 +3405,12 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_SMART_BATTERY:
 		rc = smblib_set_prop_smart_battery_enabled(chg, val);
 		break;
+	case POWER_SUPPLY_PROP_SIOP_LEVEL:
+		rc = smblib_set_prop_siop_level(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_SIOP_EVENT:
+		chg->siop_event = val->intval;
+		break;
 	default:
 		rc = -EINVAL;
 	}
@@ -3429,6 +3443,8 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_NIGHT_CHARGING:
 	case POWER_SUPPLY_PROP_SMART_BATTERY:
 	case POWER_SUPPLY_PROP_SET_SHIP_MODE:
+	case POWER_SUPPLY_PROP_SIOP_LEVEL:
+	case POWER_SUPPLY_PROP_SIOP_EVENT:
 		return 1;
 	default:
 		break;

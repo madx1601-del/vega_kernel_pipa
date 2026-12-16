@@ -519,6 +519,8 @@ enum power_supply_property {
 	// high temperature to intercept
 	POWER_SUPPLY_PROP_TEMP_MAX_FAC,
 	POWER_SUPPLY_PROP_TIME_OT,
+	POWER_SUPPLY_PROP_SIOP_LEVEL,
+	POWER_SUPPLY_PROP_SIOP_EVENT,
 };
 
 enum power_supply_type {

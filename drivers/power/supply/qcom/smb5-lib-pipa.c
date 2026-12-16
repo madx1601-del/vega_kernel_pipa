@@ -3733,6 +3733,58 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 	return 0;
 }
 
+int smblib_get_prop_siop_level(struct smb_charger *chg,
+				union power_supply_propval *val)
+{
+	val->intval = chg->siop_level;
+	return 0;
+}
+
+int smblib_set_prop_siop_level(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	int level = val->intval;
+	int max_fcc_ua, fcc_ua;
+	int rc;
+
+	if (!chg->fcc_votable || !chg->chg_disable_votable)
+		return -EINVAL;
+
+	if (level > 100)
+		level = 100;
+
+	chg->siop_level = level;
+
+	/* Unrestricted SIOP (-1 or 100): release SDHMS thermal charging vote */
+	if (level < 0 || level == 100) {
+		rc = vote(chg->chg_disable_votable, SIOP_VOTER, false, 0);
+		if (rc < 0)
+			return rc;
+		return vote(chg->fcc_votable, SIOP_VOTER, false, 0);
+	}
+
+	if (level == 0) {
+		vote(chg->fcc_votable, SIOP_VOTER, false, 0);
+		return vote(chg->chg_disable_votable, SIOP_VOTER, true, 0);
+	}
+
+	rc = vote(chg->chg_disable_votable, SIOP_VOTER, false, 0);
+	if (rc < 0)
+		return rc;
+
+	max_fcc_ua = get_client_vote(chg->fcc_votable, HW_LIMIT_VOTER);
+	if (max_fcc_ua <= 0)
+		max_fcc_ua = chg->batt_profile_fcc_ua > 0 ?
+				chg->batt_profile_fcc_ua : 5900000;
+
+	/* Clamp non-zero SIOP trickle floor at 500 mA without overflowing 32-bit int */
+	fcc_ua = max_t(int, (max_fcc_ua / 100) * level, 500000);
+	if (fcc_ua > max_fcc_ua)
+		fcc_ua = max_fcc_ua;
+
+	return vote(chg->fcc_votable, SIOP_VOTER, true, fcc_ua);
+}
+
 int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
@@ -12644,6 +12696,8 @@ int smblib_init(struct smb_charger *chg)
 	chg->cp_reason = POWER_SUPPLY_CP_NONE;
 	chg->thermal_status = TEMP_BELOW_RANGE;
 	chg->pps_thermal_level = -EINVAL;
+	chg->siop_level = 100;
+	chg->siop_event = 0;
 	chg->typec_irq_en = true;
 	chg->hvdcp_recheck_status = false;
 	chg->batt_temp_irq_enabled = false;

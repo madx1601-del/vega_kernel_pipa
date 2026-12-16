@@ -107,6 +107,7 @@ enum print_reason {
 #define FCC_MAX_QC3P5_VOTER		"FCC_MAX_QC3P5_VOTER"
 #define NON_PPS_PD_FCC_VOTER		"NON_PPS_PD_FCC_VOTER"
 #define BATT_CHARGE_IC_VOTER		"BATT_CHARGE_IC_VOTER"
+#define SIOP_VOTER			"SIOP_VOTER"
 /* thermal micros */
 #define MAX_TEMP_LEVEL		16
 /* defined for distinguish qc class_a and class_b */
@@ -757,6 +758,8 @@ struct smb_charger {
 	int			dc_temp_level;
 	int			dc_thermal_levels;
 	int			pps_thermal_level;
+	int			siop_level;
+	int			siop_event;
 	int 		*thermal_mitigation_dcp;
 	int 		*thermal_mitigation_qc2;
 	int 		*thermal_mitigation_pd_base;
@@ -1241,6 +1244,10 @@ int smblib_get_prop_wireless_version(struct smb_charger *chg,
 int smblib_set_prop_dc_temp_level(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_get_prop_dc_temp_level(struct smb_charger *chg,
+				union power_supply_propval *val);
+int smblib_set_prop_siop_level(struct smb_charger *chg,
+				const union power_supply_propval *val);
+int smblib_get_prop_siop_level(struct smb_charger *chg,
 				union power_supply_propval *val);
 int smblib_set_prop_tx_mac(struct smb_charger *chg,
 				const union power_supply_propval *val);

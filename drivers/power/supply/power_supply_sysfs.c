@@ -745,6 +745,8 @@ static struct device_attribute power_supply_attrs[] = {
 	// Factory high temperature to intercept
 	POWER_SUPPLY_ATTR(temp_max_fac),
 	POWER_SUPPLY_ATTR(time_ot),
+	POWER_SUPPLY_ATTR(siop_level),
+	POWER_SUPPLY_ATTR(siop_event),
 };
 
 static struct attribute *

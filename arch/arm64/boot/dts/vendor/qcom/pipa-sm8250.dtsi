@@ -4235,3 +4235,7 @@ And public attribution of xiaomi platforms(like pipa and so and)
 &sde_dp {
 	qcom,max-lclk-frequency-khz = <540000>;
 };
+
+&bcl_soc {
+	status = "ok";
+};

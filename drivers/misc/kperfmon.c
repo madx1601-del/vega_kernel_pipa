@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Samsung KPerfMon (/proc/kperfmon & /proc/perf_reserve) ring-buffer logger
+ * Samsung KPerfMon (/proc/kperfmon) ring-buffer logger
  */
 
 #include <linux/init.h>
@@ -8,7 +8,6 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
-#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -110,24 +109,6 @@ static const struct proc_ops kperfmon_fops = {
 	.proc_lseek	= default_llseek,
 };
 
-static int perf_reserve_show(struct seq_file *m, void *v)
-{
-	seq_puts(m, "0\n");
-	return 0;
-}
-
-static int perf_reserve_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, perf_reserve_show, NULL);
-}
-
-static const struct proc_ops perf_reserve_fops = {
-	.proc_open	= perf_reserve_open,
-	.proc_read	= seq_read,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= single_release,
-};
-
 static int __init kperfmon_init(void)
 {
 	kperfmon_buf = vzalloc(KPERFMON_BUF_SIZE);
@@ -135,7 +116,6 @@ static int __init kperfmon_init(void)
 		return -ENOMEM;
 
 	proc_create("kperfmon", 0660, NULL, &kperfmon_fops);
-	proc_create("perf_reserve", 0444, NULL, &perf_reserve_fops);
 	return 0;
 }
 late_initcall(kperfmon_init);

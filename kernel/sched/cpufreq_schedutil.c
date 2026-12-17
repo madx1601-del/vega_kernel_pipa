@@ -19,10 +19,16 @@ struct sugov_tunables {
 	unsigned int		rate_limit_us;
 	unsigned int		up_rate_limit_us;
 	unsigned int		down_rate_limit_us;
+	unsigned int		hispeed_freq;
+	unsigned int		hispeed_load;
 	unsigned int		rtg_boost_freq;
+	unsigned int		adaptive_low_freq;
+	unsigned int		adaptive_high_freq;
 	unsigned int		pl;
 	unsigned int		up_delay_freq;
 	unsigned int		target_load_thresh;
+	unsigned int		target_load_shift;
+	unsigned int		boost;
 };
 
 struct sugov_policy {
@@ -60,12 +66,15 @@ struct sugov_cpu {
 	unsigned int		cpu;
 
 	bool			iowait_boost_pending;
+	bool			rtgb_active;
 	unsigned int		iowait_boost;
 	u64			last_update;
 
 	unsigned long		util;
+	unsigned long		walt_util;
 
 	unsigned long		bw_min;
+	unsigned long		bw_max;
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
@@ -148,7 +157,12 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 	delta_ns = time - sg_policy->last_freq_update_time;
 
 	if (next_freq > sg_policy->next_freq) {
-		if (delta_ns < sg_policy->up_rate_delay_ns)
+		unsigned int up_delay_freq = READ_ONCE(sg_policy->tunables->up_delay_freq);
+		s64 up_delay = sg_policy->up_rate_delay_ns;
+
+		if (up_delay_freq && next_freq > up_delay_freq)
+			up_delay = max_t(s64, up_delay, 2000 * NSEC_PER_USEC);
+		if (delta_ns < up_delay)
 			goto rate_limited;
 	} else if (next_freq < sg_policy->next_freq) {
 		if (delta_ns < sg_policy->down_rate_delay_ns)
@@ -199,10 +213,15 @@ static void sugov_deferred_update(struct sugov_policy *sg_policy)
  * cpufreq driver limitations.
  */
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
-				  unsigned long util, unsigned long max)
+				  unsigned long util, unsigned long max,
+				  unsigned long raw_load,
+				  unsigned long uclamp_max,
+				  bool rtgb_active)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned int freq;
+	struct sugov_tunables *tunables = sg_policy->tunables;
+	unsigned int freq, base_freq, cap_freq;
+	unsigned int rtg_freq, hispeed_f, hispeed_l, alow, ahigh;
 	unsigned int idx, l_freq, h_freq;
 
 	if (arch_scale_freq_invariant())
@@ -215,6 +234,31 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 		freq = policy->cur + (policy->cur >> 2);
 
 	freq = map_util_freq(util, freq, max);
+	base_freq = freq;
+
+	rtg_freq = READ_ONCE(tunables->rtg_boost_freq);
+	if (rtgb_active && rtg_freq && util)
+		freq = max(freq, rtg_freq);
+
+	hispeed_f = READ_ONCE(tunables->hispeed_freq);
+	hispeed_l = READ_ONCE(tunables->hispeed_load);
+	if (hispeed_f && hispeed_l && raw_load * 100 >= (unsigned long)hispeed_l * max)
+		freq = max(freq, hispeed_f);
+
+	if (freq > policy->cpuinfo.min_freq) {
+		alow = READ_ONCE(tunables->adaptive_low_freq);
+		ahigh = READ_ONCE(tunables->adaptive_high_freq);
+
+		if (alow && freq < alow)
+			freq = alow;
+		else if (ahigh > alow && freq < ahigh)
+			freq = ahigh;
+	}
+
+	if (uclamp_is_used() && uclamp_max < max && freq > base_freq) {
+		cap_freq = map_util_freq(uclamp_max, policy->cpuinfo.max_freq, max);
+		freq = max(base_freq, min(freq, cap_freq));
+	}
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
@@ -268,18 +312,45 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 
 static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+	struct sugov_tunables *tunables = sg_policy->tunables;
+	unsigned long cap = capacity_orig_of(sg_cpu->cpu);
 	unsigned long min, max, util = cpu_util_cfs(cpu_rq(sg_cpu->cpu));
+	unsigned int sys_boost, thresh, shift;
+	bool rtgb = false;
 #ifdef CONFIG_SCHED_WALT
 	struct sched_walt_cpu_load walt_load = {0};
 	unsigned long walt_util = cpu_util_freq_walt(sg_cpu->cpu, &walt_load);
 
+	if (READ_ONCE(tunables->pl))
+		walt_util = max(walt_util, walt_load.pl);
+
 	util = max(util, walt_util);
+	rtgb = walt_load.rtgb_active;
 #endif
+	sg_cpu->walt_util = min(util, cap);
+	sg_cpu->rtgb_active = rtgb;
+
+	sys_boost = READ_ONCE(tunables->boost);
+	if (sys_boost)
+		boost = max(boost, mult_frac(cap, sys_boost, 100));
 
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
 	util = max(util, boost);
 	sg_cpu->bw_min = min;
-	sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
+	sg_cpu->bw_max = max;
+
+	thresh = READ_ONCE(tunables->target_load_thresh);
+	shift = READ_ONCE(tunables->target_load_shift);
+	if (thresh && sg_policy->policy->cur >= thresh && shift && shift <= 10) {
+		unsigned long actual = min(util + (util >> shift), cap);
+
+		if (actual < max)
+			max = actual;
+		sg_cpu->util = max(min, max);
+	} else {
+		sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
+	}
 }
 
 /**
@@ -444,7 +515,9 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
 
-	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
+	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap,
+			       sg_cpu->walt_util, sg_cpu->bw_max,
+			       sg_cpu->rtgb_active);
 
 	if (!sugov_update_next_freq(sg_policy, time, next_f))
 		return;
@@ -494,7 +567,8 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 {
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned long util = 0, max_cap;
+	unsigned long util = 0, raw_load = 0, uclamp_max = 0, max_cap;
+	bool rtgb = false;
 	unsigned int j;
 
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
@@ -507,9 +581,12 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		sugov_get_util(j_sg_cpu, boost);
 
 		util = max(j_sg_cpu->util, util);
+		raw_load = max(j_sg_cpu->walt_util, raw_load);
+		uclamp_max = max(j_sg_cpu->bw_max, uclamp_max);
+		rtgb |= j_sg_cpu->rtgb_active;
 	}
 
-	return get_next_freq(sg_policy, util, max_cap);
+	return get_next_freq(sg_policy, util, max_cap, raw_load, uclamp_max, rtgb);
 }
 
 static void
@@ -669,6 +746,44 @@ down_rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t 
 	return count;
 }
 
+static ssize_t hispeed_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->hispeed_freq);
+}
+
+static ssize_t
+hispeed_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	WRITE_ONCE(tunables->hispeed_freq, val);
+	return count;
+}
+
+static ssize_t hispeed_load_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->hispeed_load);
+}
+
+static ssize_t
+hispeed_load_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val) || val > 100)
+		return -EINVAL;
+	WRITE_ONCE(tunables->hispeed_load, val);
+	return count;
+}
+
 static ssize_t rtg_boost_freq_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
@@ -684,7 +799,45 @@ rtg_boost_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t coun
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	tunables->rtg_boost_freq = val;
+	WRITE_ONCE(tunables->rtg_boost_freq, val);
+	return count;
+}
+
+static ssize_t adaptive_low_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->adaptive_low_freq);
+}
+
+static ssize_t
+adaptive_low_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	WRITE_ONCE(tunables->adaptive_low_freq, val);
+	return count;
+}
+
+static ssize_t adaptive_high_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->adaptive_high_freq);
+}
+
+static ssize_t
+adaptive_high_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	WRITE_ONCE(tunables->adaptive_high_freq, val);
 	return count;
 }
 
@@ -702,7 +855,7 @@ static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf, size_t c
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	tunables->pl = !!val;
+	WRITE_ONCE(tunables->pl, !!val);
 	return count;
 }
 
@@ -721,7 +874,7 @@ up_delay_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	tunables->up_delay_freq = val;
+	WRITE_ONCE(tunables->up_delay_freq, val);
 	return count;
 }
 
@@ -740,26 +893,76 @@ target_load_thresh_store(struct gov_attr_set *attr_set, const char *buf, size_t 
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	tunables->target_load_thresh = val;
+	WRITE_ONCE(tunables->target_load_thresh, val);
+	return count;
+}
+
+static ssize_t target_load_shift_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->target_load_shift);
+}
+
+static ssize_t
+target_load_shift_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val) || val > 10)
+		return -EINVAL;
+	WRITE_ONCE(tunables->target_load_shift, val);
+	return count;
+}
+
+static ssize_t boost_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->boost);
+}
+
+static ssize_t
+boost_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val) || val > 100)
+		return -EINVAL;
+	WRITE_ONCE(tunables->boost, val);
 	return count;
 }
 
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
 static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
+static struct governor_attr hispeed_freq = __ATTR_RW(hispeed_freq);
+static struct governor_attr hispeed_load = __ATTR_RW(hispeed_load);
 static struct governor_attr rtg_boost_freq = __ATTR_RW(rtg_boost_freq);
+static struct governor_attr adaptive_low_freq = __ATTR_RW(adaptive_low_freq);
+static struct governor_attr adaptive_high_freq = __ATTR_RW(adaptive_high_freq);
 static struct governor_attr pl = __ATTR_RW(pl);
 static struct governor_attr up_delay_freq = __ATTR_RW(up_delay_freq);
 static struct governor_attr target_load_thresh = __ATTR_RW(target_load_thresh);
+static struct governor_attr target_load_shift = __ATTR_RW(target_load_shift);
+static struct governor_attr boost = __ATTR_RW(boost);
 
 static struct attribute *sugov_attributes[] = {
 	&rate_limit_us.attr,
 	&up_rate_limit_us.attr,
 	&down_rate_limit_us.attr,
+	&hispeed_freq.attr,
+	&hispeed_load.attr,
 	&rtg_boost_freq.attr,
+	&adaptive_low_freq.attr,
+	&adaptive_high_freq.attr,
 	&pl.attr,
 	&up_delay_freq.attr,
 	&target_load_thresh.attr,
+	&target_load_shift.attr,
+	&boost.attr,
 	NULL
 };
 
@@ -912,6 +1115,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 		sg_policy->tunables = global_tunables;
 		sg_policy->up_rate_limit_us = global_tunables->up_rate_limit_us;
 		sg_policy->down_rate_limit_us = global_tunables->down_rate_limit_us;
+		sg_policy->freq_update_delay_ns = global_tunables->up_rate_limit_us * NSEC_PER_USEC;
 		sg_policy->up_rate_delay_ns = global_tunables->up_rate_limit_us * NSEC_PER_USEC;
 		sg_policy->down_rate_delay_ns = global_tunables->down_rate_limit_us * NSEC_PER_USEC;
 
@@ -925,20 +1129,33 @@ static int sugov_init(struct cpufreq_policy *policy)
 		goto stop_kthread;
 	}
 
-	tunables->rate_limit_us = 2000;
-	if (cpu_lp_mask && cpu_lp_mask != cpu_possible_mask ?
-	    cpumask_test_cpu(policy->cpu, cpu_lp_mask) : (policy->cpu < 4)) {
-		tunables->up_rate_limit_us = 1000;
-		tunables->down_rate_limit_us = 10000;
+	/* SM8250 4:3:1 WALT + uClamp boot defaults */
+	tunables->up_rate_limit_us = 0;
+	tunables->rate_limit_us = 0;
+	tunables->pl = 1;
+	tunables->target_load_shift = 3;
+	if (policy->cpu < 4) {
+		tunables->down_rate_limit_us = 4000;
+		tunables->hispeed_freq = 1516800;
+		tunables->hispeed_load = 80;
+		tunables->rtg_boost_freq = 1344000;
+	} else if (policy->cpu < 7) {
+		tunables->down_rate_limit_us = 5000;
+		tunables->hispeed_freq = 1862400;
+		tunables->hispeed_load = 80;
+		tunables->rtg_boost_freq = 1478400;
+		tunables->adaptive_low_freq = 1171200;
 	} else {
-		tunables->up_rate_limit_us = 500;
-		tunables->down_rate_limit_us = 20000;
+		tunables->down_rate_limit_us = 5000;
+		tunables->hispeed_freq = 2169600;
+		tunables->hispeed_load = 85;
 	}
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
 	sg_policy->up_rate_limit_us = tunables->up_rate_limit_us;
 	sg_policy->down_rate_limit_us = tunables->down_rate_limit_us;
+	sg_policy->freq_update_delay_ns = tunables->up_rate_limit_us * NSEC_PER_USEC;
 	sg_policy->up_rate_delay_ns = tunables->up_rate_limit_us * NSEC_PER_USEC;
 	sg_policy->down_rate_delay_ns = tunables->down_rate_limit_us * NSEC_PER_USEC;
 

@@ -5319,7 +5319,21 @@ static int fg_psy_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 #ifdef CONFIG_BATT_VERIFY_BY_DS28E16_PIPA
-		pval->intval = fg->maxim_cycle_count;
+		{
+			int fg_cc = 0;
+			int max_cc = fg->maxim_cycle_count;
+
+			rc = get_cycle_count(chip->counter, &fg_cc);
+			if (!rc) {
+				if (max_cc != INT_MIN && max_cc > fg_cc)
+					pval->intval = max_cc;
+				else
+					pval->intval = fg_cc;
+			} else if (max_cc != INT_MIN) {
+				pval->intval = max_cc;
+				rc = 0;
+			}
+		}
 #else
 		rc = get_cycle_count(chip->counter, &pval->intval);
 #endif

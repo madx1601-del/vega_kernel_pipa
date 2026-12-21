@@ -108,6 +108,9 @@ enum print_reason {
 #define NON_PPS_PD_FCC_VOTER		"NON_PPS_PD_FCC_VOTER"
 #define BATT_CHARGE_IC_VOTER		"BATT_CHARGE_IC_VOTER"
 #define SIOP_VOTER			"SIOP_VOTER"
+#define BYPASS_VOTER			"BYPASS_VOTER"
+#define SLATE_VOTER			"SLATE_VOTER"
+#define BATT_PROTECT_VOTER		"BATT_PROTECT_VOTER"
 /* thermal micros */
 #define MAX_TEMP_LEVEL		16
 /* defined for distinguish qc class_a and class_b */
@@ -760,6 +763,11 @@ struct smb_charger {
 	int			pps_thermal_level;
 	int			siop_level;
 	int			siop_event;
+	int			pass_through;
+	int			batt_slate_mode;
+	int			batt_full_capacity;
+	int			batt_soc_rechg;
+	bool			batt_protect_active;
 	int 		*thermal_mitigation_dcp;
 	int 		*thermal_mitigation_qc2;
 	int 		*thermal_mitigation_pd_base;
@@ -1249,6 +1257,16 @@ int smblib_set_prop_siop_level(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_get_prop_siop_level(struct smb_charger *chg,
 				union power_supply_propval *val);
+int smblib_get_prop_fg_asoc(struct smb_charger *chg,
+				union power_supply_propval *val);
+int smblib_set_prop_pass_through(struct smb_charger *chg,
+				const union power_supply_propval *val);
+int smblib_set_prop_batt_slate_mode(struct smb_charger *chg,
+				const union power_supply_propval *val);
+int smblib_set_prop_batt_full_capacity(struct smb_charger *chg,
+				const union power_supply_propval *val);
+int smblib_set_prop_batt_soc_rechg(struct smb_charger *chg,
+				const union power_supply_propval *val);
 int smblib_set_prop_tx_mac(struct smb_charger *chg,
 				const union power_supply_propval *val);
 void smblib_set_prop_pen_mac(struct smb_charger *chg,

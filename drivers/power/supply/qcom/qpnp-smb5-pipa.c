@@ -3073,6 +3073,16 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_SMART_BATTERY,
 	POWER_SUPPLY_PROP_SIOP_LEVEL,
 	POWER_SUPPLY_PROP_SIOP_EVENT,
+	POWER_SUPPLY_PROP_BATTERY_CYCLE,
+	POWER_SUPPLY_PROP_FG_ASOC,
+	POWER_SUPPLY_PROP_PASS_THROUGH,
+	POWER_SUPPLY_PROP_BATT_SLATE_MODE,
+	POWER_SUPPLY_PROP_BATT_FULL_CAPACITY,
+	POWER_SUPPLY_PROP_BATT_SOC_RECHG,
+	POWER_SUPPLY_PROP_BATT_TEMP,
+	POWER_SUPPLY_PROP_BATT_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_BATT_CURRENT_UA_NOW,
+	POWER_SUPPLY_PROP_BATT_READ_RAW_SOC,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -3266,6 +3276,41 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_SIOP_EVENT:
 		val->intval = chg->siop_event;
 		break;
+	case POWER_SUPPLY_PROP_BATTERY_CYCLE:
+		rc = smblib_get_prop_from_bms(chg,
+				POWER_SUPPLY_PROP_CYCLE_COUNT, val);
+		break;
+	case POWER_SUPPLY_PROP_FG_ASOC:
+		rc = smblib_get_prop_fg_asoc(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_PASS_THROUGH:
+		val->intval = chg->pass_through;
+		break;
+	case POWER_SUPPLY_PROP_BATT_SLATE_MODE:
+		val->intval = chg->batt_slate_mode;
+		break;
+	case POWER_SUPPLY_PROP_BATT_FULL_CAPACITY:
+		val->intval = chg->batt_full_capacity;
+		break;
+	case POWER_SUPPLY_PROP_BATT_SOC_RECHG:
+		val->intval = chg->batt_soc_rechg;
+		break;
+	case POWER_SUPPLY_PROP_BATT_TEMP:
+		rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, val);
+		break;
+	case POWER_SUPPLY_PROP_BATT_VOLTAGE_NOW:
+		rc = smblib_get_prop_from_bms(chg,
+				POWER_SUPPLY_PROP_VOLTAGE_NOW, val);
+		break;
+	case POWER_SUPPLY_PROP_BATT_CURRENT_UA_NOW:
+		rc = smblib_get_batt_current_now(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_BATT_READ_RAW_SOC:
+		rc = smblib_get_prop_from_bms(chg,
+				POWER_SUPPLY_PROP_CAPACITY_RAW, val);
+		if (rc < 0)
+			rc = smblib_get_prop_batt_capacity(chg, val);
+		break;
 	default:
 		pr_err("batt power supply prop %d not supported\n", psp);
 		return -EINVAL;
@@ -3411,6 +3456,18 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_SIOP_EVENT:
 		chg->siop_event = val->intval;
 		break;
+	case POWER_SUPPLY_PROP_PASS_THROUGH:
+		rc = smblib_set_prop_pass_through(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_BATT_SLATE_MODE:
+		rc = smblib_set_prop_batt_slate_mode(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_BATT_FULL_CAPACITY:
+		rc = smblib_set_prop_batt_full_capacity(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_BATT_SOC_RECHG:
+		rc = smblib_set_prop_batt_soc_rechg(chg, val);
+		break;
 	default:
 		rc = -EINVAL;
 	}
@@ -3445,6 +3502,10 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_SET_SHIP_MODE:
 	case POWER_SUPPLY_PROP_SIOP_LEVEL:
 	case POWER_SUPPLY_PROP_SIOP_EVENT:
+	case POWER_SUPPLY_PROP_PASS_THROUGH:
+	case POWER_SUPPLY_PROP_BATT_SLATE_MODE:
+	case POWER_SUPPLY_PROP_BATT_FULL_CAPACITY:
+	case POWER_SUPPLY_PROP_BATT_SOC_RECHG:
 		return 1;
 	default:
 		break;

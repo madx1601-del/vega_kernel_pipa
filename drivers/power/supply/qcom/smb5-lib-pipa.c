@@ -2545,6 +2545,8 @@ static void smblib_check_input_status(struct smb_charger *chg)
 
 #define BATT_MISS_SOC_M82			15
 
+static void smblib_update_batt_protect(struct smb_charger *chg, int capacity);
+
 int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
@@ -2561,6 +2563,9 @@ int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 	}
 
 	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CAPACITY, val);
+
+	if (!rc && val->intval >= 0 && val->intval <= 100)
+		smblib_update_batt_protect(chg, val->intval);
 
 	if (val->intval == 0) {
 		power_supply_changed(chg->batt_psy);
@@ -3783,6 +3788,158 @@ int smblib_set_prop_siop_level(struct smb_charger *chg,
 		fcc_ua = max_fcc_ua;
 
 	return vote(chg->fcc_votable, SIOP_VOTER, true, fcc_ua);
+}
+
+int smblib_get_prop_fg_asoc(struct smb_charger *chg,
+				union power_supply_propval *val)
+{
+	union power_supply_propval full = {0, };
+	union power_supply_propval design = {0, };
+	union power_supply_propval soh = {0, };
+	int rc;
+
+	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CHARGE_FULL, &full);
+	if (!rc)
+		rc = smblib_get_prop_from_bms(chg,
+				POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, &design);
+
+	if (!rc && design.intval > 0 && full.intval > 0) {
+		int asoc = (int)div_s64((s64)full.intval * 100, design.intval);
+
+		if (asoc > 100)
+			asoc = 100;
+		if (asoc < 1)
+			asoc = 1;
+		val->intval = asoc;
+		return 0;
+	}
+
+	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOH, &soh);
+	if (!rc) {
+		val->intval = clamp_val(soh.intval, 1, 100);
+		return 0;
+	}
+
+	return rc;
+}
+
+static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
+{
+	int limit = chg->batt_full_capacity;
+	int rechg;
+
+	if (!chg->fcc_votable || !chg->chg_disable_votable)
+		return;
+
+	if (limit <= 0 || limit >= 100) {
+		if (chg->batt_protect_active) {
+			chg->batt_protect_active = false;
+			vote(chg->chg_disable_votable, BATT_PROTECT_VOTER,
+					false, 0);
+			vote(chg->fcc_votable, BATT_PROTECT_VOTER, false, 0);
+		}
+		return;
+	}
+
+	rechg = chg->batt_soc_rechg;
+	if (rechg <= 0 || rechg >= limit)
+		rechg = max_t(int, limit - 5, 1);
+
+	if (!chg->batt_protect_active && capacity >= limit) {
+		chg->batt_protect_active = true;
+		vote(chg->chg_disable_votable, BATT_PROTECT_VOTER, true, 0);
+		vote(chg->fcc_votable, BATT_PROTECT_VOTER, true, 0);
+		pr_info("batt_protect: paused charging at %d%% (limit=%d%%)\n",
+				capacity, limit);
+	} else if (chg->batt_protect_active && capacity <= rechg) {
+		chg->batt_protect_active = false;
+		vote(chg->chg_disable_votable, BATT_PROTECT_VOTER, false, 0);
+		vote(chg->fcc_votable, BATT_PROTECT_VOTER, false, 0);
+		pr_info("batt_protect: resumed charging at %d%% (rechg=%d%%)\n",
+				capacity, rechg);
+	}
+}
+
+int smblib_set_prop_pass_through(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	bool enable = !!val->intval;
+	int rc;
+
+	if (!chg->fcc_votable || !chg->chg_disable_votable)
+		return -EINVAL;
+
+	chg->pass_through = enable ? 1 : 0;
+
+	/* Hardware bypass: keep USB VBUS powering VPH_PWR, zero battery FCC */
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, enable, 0);
+	if (rc < 0)
+		return rc;
+	rc = vote(chg->fcc_votable, BYPASS_VOTER, enable, 0);
+	if (rc < 0)
+		return rc;
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+	return 0;
+}
+
+int smblib_set_prop_batt_slate_mode(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	bool enable = !!val->intval;
+	int rc;
+
+	if (!chg->fcc_votable || !chg->chg_disable_votable)
+		return -EINVAL;
+
+	chg->batt_slate_mode = enable ? 1 : 0;
+
+	rc = vote(chg->chg_disable_votable, SLATE_VOTER, enable, 0);
+	if (rc < 0)
+		return rc;
+	rc = vote(chg->fcc_votable, SLATE_VOTER, enable, 0);
+	if (rc < 0)
+		return rc;
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+	return 0;
+}
+
+int smblib_set_prop_batt_full_capacity(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	union power_supply_propval cap = {0, };
+	int limit = val->intval;
+
+	if (limit > 100)
+		limit = 100;
+	if (limit > 0 && limit < 50)
+		limit = 50;
+
+	chg->batt_full_capacity = limit;
+
+	if (!smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CAPACITY, &cap))
+		smblib_update_batt_protect(chg, cap.intval);
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+	return 0;
+}
+
+int smblib_set_prop_batt_soc_rechg(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	union power_supply_propval cap = {0, };
+	int rechg = clamp_val(val->intval, 0, 99);
+
+	chg->batt_soc_rechg = rechg;
+
+	if (!smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CAPACITY, &cap))
+		smblib_update_batt_protect(chg, cap.intval);
+
+	return 0;
 }
 
 int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
@@ -12698,6 +12855,11 @@ int smblib_init(struct smb_charger *chg)
 	chg->pps_thermal_level = -EINVAL;
 	chg->siop_level = 100;
 	chg->siop_event = 0;
+	chg->pass_through = 0;
+	chg->batt_slate_mode = 0;
+	chg->batt_full_capacity = 100;
+	chg->batt_soc_rechg = 95;
+	chg->batt_protect_active = false;
 	chg->typec_irq_en = true;
 	chg->hvdcp_recheck_status = false;
 	chg->batt_temp_irq_enabled = false;

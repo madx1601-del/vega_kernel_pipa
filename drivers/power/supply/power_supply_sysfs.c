@@ -747,6 +747,17 @@ static struct device_attribute power_supply_attrs[] = {
 	POWER_SUPPLY_ATTR(time_ot),
 	POWER_SUPPLY_ATTR(siop_level),
 	POWER_SUPPLY_ATTR(siop_event),
+	/* Samsung One UI battery bridge properties */
+	POWER_SUPPLY_ATTR(battery_cycle),
+	POWER_SUPPLY_ATTR(fg_asoc),
+	POWER_SUPPLY_ATTR(pass_through),
+	POWER_SUPPLY_ATTR(batt_slate_mode),
+	POWER_SUPPLY_ATTR(batt_full_capacity),
+	POWER_SUPPLY_ATTR(batt_soc_rechg),
+	POWER_SUPPLY_ATTR(batt_temp),
+	POWER_SUPPLY_ATTR(batt_voltage_now),
+	POWER_SUPPLY_ATTR(batt_current_ua_now),
+	POWER_SUPPLY_ATTR(batt_read_raw_soc),
 };
 
 static struct attribute *

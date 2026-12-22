@@ -3890,6 +3890,14 @@ static int nvt_drm_panel_notifier_callback(struct notifier_block *self, unsigned
 				flush_workqueue(ts->event_wq);
 				nvt_ts_suspend(&ts->client->dev);
 			}
+		} else if (event == MI_DRM_EARLY_EVENT_BLANK) {
+			if ((*blank == MI_DRM_BLANK_LP1 ||
+			     *blank == MI_DRM_BLANK_LP2) &&
+			    ts->db_wakeup) {
+				NVT_LOG("event=%lu, *blank=%d (AOD DT2W)\n", event, *blank);
+				flush_workqueue(ts->event_wq);
+				nvt_ts_suspend(&ts->client->dev);
+			}
 		} else if (event == MI_DRM_EVENT_BLANK) {
 			if (*blank == MI_DRM_BLANK_UNBLANK) {
 				NVT_LOG("event=%lu, *blank=%d\n", event, *blank);

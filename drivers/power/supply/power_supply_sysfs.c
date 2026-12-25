@@ -364,6 +364,18 @@ static ssize_t power_supply_store_property(struct device *dev,
 			return count;
 
 		break;
+	case POWER_SUPPLY_PROP_BATT_FULL_CAPACITY: {
+		long long_val;
+
+		/* Accept both bare integers ("90") and Samsung suffixes ("90 OPTION", "80 HIGHSOC", "80 SLEEP") */
+		if (sscanf(buf, "%ld", &long_val) != 1)
+			return -EINVAL;
+		value.intval = (int)long_val;
+		ret = power_supply_set_property(psy, psp, &value);
+		if (ret < 0)
+			return ret;
+		return count;
+	}
 	default:
 		ret = -EINVAL;
 	}

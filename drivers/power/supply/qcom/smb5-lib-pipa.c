@@ -2441,7 +2441,9 @@ int smblib_vbus_regulator_is_enabled(struct regulator_dev *rdev)
 int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
-	if ((get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1)) {
+	if (get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1 ||
+	    get_client_vote(chg->chg_disable_votable, BATT_PROTECT_VOTER) == 1 ||
+	    get_client_vote(chg->chg_disable_votable, SLATE_VOTER) == 1) {
 		val->intval = 1;
 	} else if (bypass_charging) {
 		val->intval = 2;
@@ -3259,7 +3261,10 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
           	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
           	bypass_charging = 1;
       	} else {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
+          	if (!chg->pass_through)
+          		rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
+          	else
+          		rc = 0;
           	bypass_charging = 0;
       	}
 
@@ -3823,6 +3828,34 @@ int smblib_get_prop_fg_asoc(struct smb_charger *chg,
 	return rc;
 }
 
+static void smblib_set_cp_pause(struct smb_charger *chg, const char *voter,
+				bool disable)
+{
+	struct power_supply *cp_psy;
+	union power_supply_propval pval = { .intval = 0 };
+
+	if (!chg->cp_disable_votable)
+		chg->cp_disable_votable = find_votable("CP_DISABLE");
+	if (chg->cp_disable_votable)
+		vote(chg->cp_disable_votable, voter, disable, 0);
+
+	/*
+	 * On pipa, bq2597x-standalone is driven via CHARGING_ENABLED by
+	 * pd_policy_manager_pipa / cp_qc30_pipa rather than CP_DISABLE.
+	 * Cut the charge pump immediately when pausing; pdpm/qc30 will
+	 * re-enable it naturally once input_suspend clears.
+	 */
+	if (disable) {
+		cp_psy = power_supply_get_by_name("bq2597x-standalone");
+		if (cp_psy) {
+			power_supply_set_property(cp_psy,
+					POWER_SUPPLY_PROP_CHARGING_ENABLED,
+					&pval);
+			power_supply_put(cp_psy);
+		}
+	}
+}
+
 static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
 {
 	int limit = chg->batt_full_capacity;
@@ -3831,30 +3864,45 @@ static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
 	if (!chg->fcc_votable || !chg->chg_disable_votable)
 		return;
 
-	if (limit <= 0 || limit >= 100) {
+	/*
+	 * Samsung One UI Basic protection writes batt_full_capacity=100 and
+	 * batt_soc_rechg=1 (flag meaning "enable 100% -> 95% Basic mode").
+	 * Any other batt_soc_rechg with limit>=100 means protection off.
+	 */
+	if (limit <= 0 || limit > 100 ||
+	    (limit == 100 && chg->batt_soc_rechg != 1)) {
 		if (chg->batt_protect_active) {
 			chg->batt_protect_active = false;
 			vote(chg->chg_disable_votable, BATT_PROTECT_VOTER,
 					false, 0);
 			vote(chg->fcc_votable, BATT_PROTECT_VOTER, false, 0);
+			smblib_set_cp_pause(chg, BATT_PROTECT_VOTER, false);
+			if (chg->batt_psy)
+				power_supply_changed(chg->batt_psy);
 		}
 		return;
 	}
 
 	rechg = chg->batt_soc_rechg;
-	if (rechg <= 0 || rechg >= limit)
+	if (rechg <= 1 || rechg >= limit)
 		rechg = max_t(int, limit - 5, 1);
 
 	if (!chg->batt_protect_active && capacity >= limit) {
 		chg->batt_protect_active = true;
 		vote(chg->chg_disable_votable, BATT_PROTECT_VOTER, true, 0);
 		vote(chg->fcc_votable, BATT_PROTECT_VOTER, true, 0);
+		smblib_set_cp_pause(chg, BATT_PROTECT_VOTER, true);
+		if (chg->batt_psy)
+			power_supply_changed(chg->batt_psy);
 		pr_info("batt_protect: paused charging at %d%% (limit=%d%%)\n",
 				capacity, limit);
 	} else if (chg->batt_protect_active && capacity <= rechg) {
 		chg->batt_protect_active = false;
 		vote(chg->chg_disable_votable, BATT_PROTECT_VOTER, false, 0);
 		vote(chg->fcc_votable, BATT_PROTECT_VOTER, false, 0);
+		smblib_set_cp_pause(chg, BATT_PROTECT_VOTER, false);
+		if (chg->batt_psy)
+			power_supply_changed(chg->batt_psy);
 		pr_info("batt_protect: resumed charging at %d%% (rechg=%d%%)\n",
 				capacity, rechg);
 	}
@@ -3878,6 +3926,7 @@ int smblib_set_prop_pass_through(struct smb_charger *chg,
 	rc = vote(chg->fcc_votable, BYPASS_VOTER, enable, 0);
 	if (rc < 0)
 		return rc;
+	smblib_set_cp_pause(chg, BYPASS_VOTER, enable);
 
 	if (chg->batt_psy)
 		power_supply_changed(chg->batt_psy);
@@ -3901,6 +3950,7 @@ int smblib_set_prop_batt_slate_mode(struct smb_charger *chg,
 	rc = vote(chg->fcc_votable, SLATE_VOTER, enable, 0);
 	if (rc < 0)
 		return rc;
+	smblib_set_cp_pause(chg, SLATE_VOTER, enable);
 
 	if (chg->batt_psy)
 		power_supply_changed(chg->batt_psy);

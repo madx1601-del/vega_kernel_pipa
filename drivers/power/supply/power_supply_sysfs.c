@@ -822,6 +822,79 @@ void power_supply_init_attrs(struct device_type *dev_type)
 		__power_supply_attrs[i] = &power_supply_attrs[i].attr;
 }
 
+static bool power_supply_skip_uevent_prop(const char *name,
+					  enum power_supply_property psp)
+{
+	/*
+	 * Android android.hardware.health@2.1-service HealthLoop::UeventEvent
+	 * reads into a fixed 2048-byte buffer and silently drops any uevent
+	 * with length >= 2047. Skip redundant/debug properties from the
+	 * battery and bms uevent payloads only; all sysfs nodes remain intact.
+	 */
+	if (!strcmp(name, "battery")) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_SIOP_LEVEL:
+		case POWER_SUPPLY_PROP_SIOP_EVENT:
+		case POWER_SUPPLY_PROP_BATTERY_CYCLE:
+		case POWER_SUPPLY_PROP_FG_ASOC:
+		case POWER_SUPPLY_PROP_PASS_THROUGH:
+		case POWER_SUPPLY_PROP_BATT_SLATE_MODE:
+		case POWER_SUPPLY_PROP_BATT_FULL_CAPACITY:
+		case POWER_SUPPLY_PROP_BATT_SOC_RECHG:
+		case POWER_SUPPLY_PROP_BATT_TEMP:
+		case POWER_SUPPLY_PROP_BATT_VOLTAGE_NOW:
+		case POWER_SUPPLY_PROP_BATT_CURRENT_UA_NOW:
+		case POWER_SUPPLY_PROP_BATT_READ_RAW_SOC:
+		case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
+		case POWER_SUPPLY_PROP_CURRENT_QNOVO:
+		case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
+		case POWER_SUPPLY_PROP_SW_JEITA_ENABLED:
+		case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
+		case POWER_SUPPLY_PROP_SET_SHIP_MODE:
+		case POWER_SUPPLY_PROP_DC_THERMAL_LEVELS:
+		case POWER_SUPPLY_PROP_RERUN_AICL:
+		case POWER_SUPPLY_PROP_DP_DM:
+		case POWER_SUPPLY_PROP_DP_DM_BQ:
+		case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
+		case POWER_SUPPLY_PROP_TYPE_RECHECK:
+		case POWER_SUPPLY_PROP_WARM_FAKE_CHARGING:
+		case POWER_SUPPLY_PROP_STEP_VFLOAT_INDEX:
+		case POWER_SUPPLY_PROP_SMART_BATTERY:
+		case POWER_SUPPLY_PROP_NIGHT_CHARGING:
+		case POWER_SUPPLY_PROP_FORCE_RECHARGE:
+		case POWER_SUPPLY_PROP_RECHARGE_VBAT:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	if (!strcmp(name, "bms")) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_PAGE0_DATA:
+		case POWER_SUPPLY_PROP_DS_STATUS:
+		case POWER_SUPPLY_PROP_ROMID:
+		case POWER_SUPPLY_PROP_CYCLE_COUNTS:
+		case POWER_SUPPLY_PROP_ESR_ACTUAL:
+		case POWER_SUPPLY_PROP_ESR_NOMINAL:
+		case POWER_SUPPLY_PROP_CHARGE_NOW_RAW:
+		case POWER_SUPPLY_PROP_CHARGE_COUNTER_SHADOW:
+		case POWER_SUPPLY_PROP_CLEAR_SOH:
+		case POWER_SUPPLY_PROP_DEBUG_BATTERY:
+		case POWER_SUPPLY_PROP_CC_STEP:
+		case POWER_SUPPLY_PROP_CC_STEP_SEL:
+		case POWER_SUPPLY_PROP_BATT_AGE_LEVEL:
+		case POWER_SUPPLY_PROP_SCALE_MODE_EN:
+		case POWER_SUPPLY_PROP_CALIBRATE:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	return false;
+}
+
 int power_supply_uevent(struct device *dev, struct kobj_uevent_env *env)
 {
 	struct power_supply *psy = dev_get_drvdata(dev);
@@ -846,6 +919,10 @@ int power_supply_uevent(struct device *dev, struct kobj_uevent_env *env)
 		struct device_attribute *attr;
 		const char *str;
 		char *line, *ustr;
+
+		if (power_supply_skip_uevent_prop(psy->desc->name,
+						  psy->desc->properties[j]))
+			continue;
 
 		attr = &power_supply_attrs[psy->desc->properties[j]];
 

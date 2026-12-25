@@ -2848,6 +2848,12 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 		break;
 	}
 
+	if ((chg->batt_protect_active || chg->pass_through ||
+	     chg->batt_slate_mode) && (usb_online || dc_online)) {
+		val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
 	if (is_charging_paused(chg)) {
 		val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		return 0;
@@ -3856,6 +3862,32 @@ static void smblib_set_cp_pause(struct smb_charger *chg, const char *voter,
 	}
 }
 
+static void smblib_batt_protect_uevent_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					       batt_protect_uevent_work.work);
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+}
+
+static void smblib_notify_batt_protect_change(struct smb_charger *chg,
+					      bool paused)
+{
+	if (paused)
+		cancel_delayed_work(&chg->batt_protect_uevent_work);
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+	/*
+	 * On resume, PM8150B BATTERY_CHARGER_STATUS_1_REG takes ~200-300ms
+	 * to leave DISABLE_CHARGE/PAUSE_CHARGE. Emit a follow-up uevent once
+	 * hardware status has settled so userspace updates without replugging.
+	 */
+	if (!paused)
+		mod_delayed_work(system_wq, &chg->batt_protect_uevent_work,
+				 msecs_to_jiffies(400));
+}
+
 static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
 {
 	int limit = chg->batt_full_capacity;
@@ -3877,8 +3909,7 @@ static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
 					false, 0);
 			vote(chg->fcc_votable, BATT_PROTECT_VOTER, false, 0);
 			smblib_set_cp_pause(chg, BATT_PROTECT_VOTER, false);
-			if (chg->batt_psy)
-				power_supply_changed(chg->batt_psy);
+			smblib_notify_batt_protect_change(chg, false);
 		}
 		return;
 	}
@@ -3892,8 +3923,7 @@ static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
 		vote(chg->chg_disable_votable, BATT_PROTECT_VOTER, true, 0);
 		vote(chg->fcc_votable, BATT_PROTECT_VOTER, true, 0);
 		smblib_set_cp_pause(chg, BATT_PROTECT_VOTER, true);
-		if (chg->batt_psy)
-			power_supply_changed(chg->batt_psy);
+		smblib_notify_batt_protect_change(chg, true);
 		pr_info("batt_protect: paused charging at %d%% (limit=%d%%)\n",
 				capacity, limit);
 	} else if (chg->batt_protect_active && capacity <= rechg) {
@@ -3901,8 +3931,7 @@ static void smblib_update_batt_protect(struct smb_charger *chg, int capacity)
 		vote(chg->chg_disable_votable, BATT_PROTECT_VOTER, false, 0);
 		vote(chg->fcc_votable, BATT_PROTECT_VOTER, false, 0);
 		smblib_set_cp_pause(chg, BATT_PROTECT_VOTER, false);
-		if (chg->batt_psy)
-			power_supply_changed(chg->batt_psy);
+		smblib_notify_batt_protect_change(chg, false);
 		pr_info("batt_protect: resumed charging at %d%% (rechg=%d%%)\n",
 				capacity, rechg);
 	}
@@ -3928,8 +3957,7 @@ int smblib_set_prop_pass_through(struct smb_charger *chg,
 		return rc;
 	smblib_set_cp_pause(chg, BYPASS_VOTER, enable);
 
-	if (chg->batt_psy)
-		power_supply_changed(chg->batt_psy);
+	smblib_notify_batt_protect_change(chg, enable);
 	return 0;
 }
 
@@ -3952,8 +3980,7 @@ int smblib_set_prop_batt_slate_mode(struct smb_charger *chg,
 		return rc;
 	smblib_set_cp_pause(chg, SLATE_VOTER, enable);
 
-	if (chg->batt_psy)
-		power_supply_changed(chg->batt_psy);
+	smblib_notify_batt_protect_change(chg, enable);
 	return 0;
 }
 
@@ -12858,6 +12885,8 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->check_init_boot, smb_check_init_boot);
 	INIT_DELAYED_WORK(&chg->check_sc8551_work, smb_check_sc8551_work);
 	INIT_DELAYED_WORK(&chg->check_batt_missing_work, check_batt_missing);
+	INIT_DELAYED_WORK(&chg->batt_protect_uevent_work,
+			  smblib_batt_protect_uevent_work);
 
 	if (chg->wa_flags & CHG_TERMINATION_WA) {
 		INIT_WORK(&chg->chg_termination_work,
@@ -13050,6 +13079,7 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->step_charge_notify_work);
 		cancel_delayed_work_sync(&chg->clean_cp_to_sw_work);
 		cancel_delayed_work_sync(&chg->check_batt_missing_work);
+		cancel_delayed_work_sync(&chg->batt_protect_uevent_work);
 
 		power_supply_unreg_notifier(&chg->nb);
 		smblib_destroy_votables(chg);

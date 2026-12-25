@@ -768,6 +768,7 @@ struct smb_charger {
 	int			batt_full_capacity;
 	int			batt_soc_rechg;
 	bool			batt_protect_active;
+	struct delayed_work	batt_protect_uevent_work;
 	int 		*thermal_mitigation_dcp;
 	int 		*thermal_mitigation_qc2;
 	int 		*thermal_mitigation_pd_base;

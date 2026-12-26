@@ -6,6 +6,7 @@
 #include <asm/cacheflush.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <soc/qcom/scm.h>
 #include <soc/qcom/secure_buffer.h>
 #include <linux/shmem_fs.h>
@@ -1013,8 +1014,23 @@ int kgsl_sharedmem_page_alloc_user(struct kgsl_device *device,
 	 * routine by finding the faulted page in constant time.
 	 */
 
-	memdesc->pages = kvcalloc(len_alloc, sizeof(*memdesc->pages),
-		GFP_KERNEL);
+	/*
+	 * Avoid order>=1 direct reclaim & cross-CPU drain_all_pages() stalls on
+	 * RT RenderEngine / RenderThread when allocating large page-pointer
+	 * arrays (> PAGE_SIZE). Try non-blocking kmalloc first and fall back
+	 * directly to order-0 vzalloc() if no contiguous block is ready.
+	 */
+	if (len_alloc * sizeof(*memdesc->pages) > PAGE_SIZE) {
+		memdesc->pages = kmalloc_array(len_alloc,
+			sizeof(*memdesc->pages),
+			GFP_NOWAIT | __GFP_NOWARN | __GFP_NORETRY | __GFP_ZERO);
+		if (!memdesc->pages)
+			memdesc->pages = vzalloc(len_alloc *
+				sizeof(*memdesc->pages));
+	} else {
+		memdesc->pages = kcalloc(len_alloc, sizeof(*memdesc->pages),
+			GFP_KERNEL);
+	}
 	memdesc->page_count = 0;
 	memdesc->size = 0;
 
@@ -1610,12 +1626,16 @@ static void kgsl_pool_sync_for_device(struct device *dev, struct page *page,
 void kgsl_zero_page(struct page *p, unsigned int order,
 					struct device *dev)
 {
+#ifndef CONFIG_HIGHMEM
+	memset(page_address(p), 0, PAGE_SIZE << order);
+#else
 	int i;
 
 	for (i = 0; i < (1 << order); i++) {
 		struct page *page = nth_page(p, i);
 		clear_highpage(page);
 	}
+#endif
 	kgsl_pool_sync_for_device(dev, p, PAGE_SIZE << order);
 }
 

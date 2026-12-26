@@ -6,10 +6,11 @@
 #define __KGSL_POOL_H
 
 #ifdef CONFIG_QCOM_KGSL_USE_SHMEM
-static inline void kgsl_init_page_pools(struct platform_device *pdev) { }
+static inline void kgsl_init_page_pools(struct platform_device *pdev,
+					struct device *dev) { }
 static inline void kgsl_exit_page_pools(void) { }
 #else
-void kgsl_init_page_pools(struct platform_device *pdev);
+void kgsl_init_page_pools(struct platform_device *pdev, struct device *dev);
 void kgsl_exit_page_pools(void);
 void kgsl_pool_free_pages(struct page **pages, unsigned int page_count);
 int kgsl_pool_alloc_page(int *page_size, struct page **pages,

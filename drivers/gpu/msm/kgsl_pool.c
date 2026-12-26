@@ -5,9 +5,12 @@
 
 #include <asm/cacheflush.h>
 #include <linux/highmem.h>
+#include <linux/kthread.h>
 #include <linux/of.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
 #include <linux/swap.h>
+#include <linux/wait.h>
 
 #include "kgsl_device.h"
 #include "kgsl_pool.h"
@@ -30,17 +33,22 @@
  */
 struct kgsl_page_pool {
 	unsigned int pool_order;
-	atomic_t page_count;
+	atomic_t dirty_count;
+	atomic_t zeroed_count;
 	unsigned int reserved_pages;
 	bool allocation_allowed;
 	unsigned int max_pages;
 	spinlock_t list_lock;
 	struct llist_head page_list;
+	struct llist_head zeroed_list;
 };
 
 static struct kgsl_page_pool kgsl_pools[KGSL_MAX_POOLS];
 static int kgsl_num_pools;
 static int kgsl_pool_max_pages;
+static struct device *kgsl_zero_dev;
+static struct task_struct *kgsl_zero_task;
+static DECLARE_WAIT_QUEUE_HEAD(kgsl_zero_wq);
 
 
 /* Returns KGSL pool corresponding to input page order*/
@@ -57,20 +65,29 @@ _kgsl_get_pool_from_order(unsigned int order)
 	return NULL;
 }
 
-/* Add a page to specified pool */
+/* Add a dirty (unzeroed) page to specified pool */
 static void
-_kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
+_kgsl_pool_add_dirty(struct kgsl_page_pool *pool, struct page *p)
 {
-
 	llist_add((struct llist_node *)&p->lru, &pool->page_list);
-	atomic_inc(&pool->page_count);
+	atomic_inc(&pool->dirty_count);
 	mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
 			    (1 << pool->pool_order));
 }
 
-/* Returns a page from specified pool */
+/* Add a pre-zeroed & DMA-synced page to specified pool */
+static void
+_kgsl_pool_add_zeroed(struct kgsl_page_pool *pool, struct page *p)
+{
+	llist_add((struct llist_node *)&p->lru, &pool->zeroed_list);
+	atomic_inc(&pool->zeroed_count);
+	mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
+			    (1 << pool->pool_order));
+}
+
+/* Returns a dirty page from specified pool */
 static struct page *
-_kgsl_pool_get_page(struct kgsl_page_pool *pool)
+_kgsl_pool_get_dirty(struct kgsl_page_pool *pool)
 {
 	struct llist_node *node;
 	struct page *p = NULL;
@@ -80,7 +97,7 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 	spin_unlock(&pool->list_lock);
 
 	if (node) {
-		atomic_dec(&pool->page_count);
+		atomic_dec(&pool->dirty_count);
 		p = container_of((struct list_head *)node, typeof(*p), lru);
 		mod_node_page_state(page_pgdat(p),
 				    NR_KERNEL_MISC_RECLAIMABLE,
@@ -89,11 +106,89 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 	return p;
 }
 
+/* Returns a pre-zeroed & DMA-synced page from specified pool */
+static struct page *
+_kgsl_pool_get_zeroed(struct kgsl_page_pool *pool)
+{
+	struct llist_node *node;
+	struct page *p = NULL;
+
+	spin_lock(&pool->list_lock);
+	node = llist_del_first(&pool->zeroed_list);
+	spin_unlock(&pool->list_lock);
+
+	if (node) {
+		atomic_dec(&pool->zeroed_count);
+		p = container_of((struct list_head *)node, typeof(*p), lru);
+		mod_node_page_state(page_pgdat(p),
+				    NR_KERNEL_MISC_RECLAIMABLE,
+				    -(1 << pool->pool_order));
+	}
+	return p;
+}
+
+static bool kgsl_pool_has_dirty(void)
+{
+	int i;
+
+	for (i = 0; i < kgsl_num_pools; i++) {
+		if (atomic_read(&kgsl_pools[i].dirty_count) > 0)
+			return true;
+	}
+	return false;
+}
+
+static int kgsl_pool_zeroer_fn(void *data)
+{
+	while (!kthread_should_stop()) {
+		bool did_work;
+
+		wait_event_interruptible(kgsl_zero_wq,
+			kthread_should_stop() || kgsl_pool_has_dirty());
+		if (kthread_should_stop())
+			break;
+
+		do {
+			int i;
+
+			did_work = false;
+			for (i = kgsl_num_pools - 1; i >= 0; i--) {
+				struct kgsl_page_pool *pool = &kgsl_pools[i];
+				struct page *p;
+
+				if (kthread_should_stop())
+					return 0;
+
+				p = _kgsl_pool_get_dirty(pool);
+				if (!p)
+					continue;
+
+				kgsl_zero_page(p, pool->pool_order,
+					       READ_ONCE(kgsl_zero_dev));
+				_kgsl_pool_add_zeroed(pool, p);
+				did_work = true;
+				cond_resched();
+				/* Re-prioritize highest-order pools first */
+				break;
+			}
+		} while (did_work);
+	}
+
+	return 0;
+}
+
+static unsigned int
+kgsl_pool_page_count(struct kgsl_page_pool *pool)
+{
+	return (unsigned int)(atomic_read(&pool->dirty_count) +
+			      atomic_read(&pool->zeroed_count));
+}
+
 /* Returns the number of pages in specified pool */
 static int
 kgsl_pool_size(struct kgsl_page_pool *pool)
 {
-	return atomic_read(&pool->page_count) * (1 << pool->pool_order);
+	return (int)kgsl_pool_page_count(pool) * (1 << pool->pool_order);
 }
 
 /* Returns the number of pages in all kgsl page pools */
@@ -138,7 +233,11 @@ _kgsl_pool_shrink(struct kgsl_page_pool *pool, int num_pages)
 		return pcount;
 
 	for (j = 0; j < num_pages >> pool->pool_order; j++) {
-		struct page *page = _kgsl_pool_get_page(pool);
+		/* Reclaim dirty pages before wasting pre-zeroed ones */
+		struct page *page = _kgsl_pool_get_dirty(pool);
+
+		if (page == NULL)
+			page = _kgsl_pool_get_zeroed(pool);
 
 		if (page != NULL) {
 			_kgsl_free_pages(page, pool->pool_order);
@@ -273,6 +372,7 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	int order = get_order(*page_size);
 	int pool_idx;
 	size_t size = 0;
+	bool prezeroed = false;
 
 	if ((pages == NULL) || pages_len < (*page_size >> PAGE_SHIFT))
 		return -EINVAL;
@@ -311,7 +411,12 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	}
 
 	pool_idx = kgsl_pool_idx_lookup(order);
-	page = _kgsl_pool_get_page(pool);
+	page = _kgsl_pool_get_zeroed(pool);
+	if (page != NULL) {
+		prezeroed = true;
+	} else {
+		page = _kgsl_pool_get_dirty(pool);
+	}
 
 	/* Allocate a new page if not allocated from pool */
 	if (page == NULL) {
@@ -336,7 +441,8 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	}
 
 done:
-	kgsl_zero_page(page, order, dev);
+	if (!prezeroed || unlikely(dev != READ_ONCE(kgsl_zero_dev)))
+		kgsl_zero_page(page, order, dev);
 	for (j = 0; j < (*page_size >> PAGE_SHIFT); j++) {
 		p = nth_page(page, j);
 		pages[pcount] = p;
@@ -370,8 +476,10 @@ void kgsl_pool_free_page(struct page *page)
 	if (!kgsl_pool_max_pages ||
 			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
 		pool = _kgsl_get_pool_from_order(page_order);
-		if (pool && (atomic_read(&pool->page_count) < pool->max_pages)) {
-			_kgsl_pool_add_page(pool, page);
+		if (pool && (kgsl_pool_page_count(pool) < pool->max_pages)) {
+			_kgsl_pool_add_dirty(pool, page);
+			if (!IS_ERR_OR_NULL(kgsl_zero_task))
+				wake_up_interruptible(&kgsl_zero_wq);
 			return;
 		}
 	}
@@ -412,7 +520,7 @@ static void kgsl_pool_reserve_pages(void)
 			int order = kgsl_pools[i].pool_order;
 			page = _kgsl_alloc_pages(order);
 			if (page != NULL)
-				_kgsl_pool_add_page(&kgsl_pools[i], page);
+				_kgsl_pool_add_dirty(&kgsl_pools[i], page);
 		}
 	}
 }
@@ -476,6 +584,9 @@ static void kgsl_pool_config(unsigned int order, unsigned int reserved_pages,
 	kgsl_pools[kgsl_num_pools].max_pages = max_pages;
 	spin_lock_init(&kgsl_pools[kgsl_num_pools].list_lock);
 	init_llist_head(&kgsl_pools[kgsl_num_pools].page_list);
+	init_llist_head(&kgsl_pools[kgsl_num_pools].zeroed_list);
+	atomic_set(&kgsl_pools[kgsl_num_pools].dirty_count, 0);
+	atomic_set(&kgsl_pools[kgsl_num_pools].zeroed_count, 0);
 	kgsl_num_pools++;
 }
 
@@ -538,8 +649,9 @@ static void kgsl_of_get_mempools(struct device_node *parent)
 	}
 }
 
-void kgsl_init_page_pools(struct platform_device *pdev)
+void kgsl_init_page_pools(struct platform_device *pdev, struct device *dev)
 {
+	WRITE_ONCE(kgsl_zero_dev, dev ? dev : &pdev->dev);
 
 	/* Get GPU mempools data and configure pools */
 	kgsl_of_get_mempools(pdev->dev.of_node);
@@ -547,12 +659,28 @@ void kgsl_init_page_pools(struct platform_device *pdev)
 	/* Reserve the appropriate number of pages for each pool */
 	kgsl_pool_reserve_pages();
 
+	/* Start background zeroer to pre-zero & cache-clean pool pages */
+	kgsl_zero_task = kthread_run(kgsl_pool_zeroer_fn, NULL,
+				     "kgsl_pool_zero");
+	if (IS_ERR(kgsl_zero_task)) {
+		pr_warn("kgsl: failed to start kgsl_pool_zero thread (%ld)\n",
+			PTR_ERR(kgsl_zero_task));
+		kgsl_zero_task = NULL;
+	} else {
+		wake_up_interruptible(&kgsl_zero_wq);
+	}
+
 	/* Initialize shrinker */
 	register_shrinker(&kgsl_pool_shrinker);
 }
 
 void kgsl_exit_page_pools(void)
 {
+	if (kgsl_zero_task) {
+		kthread_stop(kgsl_zero_task);
+		kgsl_zero_task = NULL;
+	}
+
 	/* Release all pages in pools, if any.*/
 	kgsl_pool_reduce(0, true);
 

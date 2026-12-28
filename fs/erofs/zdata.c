@@ -491,6 +491,10 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 	int err;
 
 	/* no available pcluster, let's allocate one */
+	if (!(map->m_pa >> PAGE_SHIFT)) {
+		DBG_BUGON(1);
+		return -EFSCORRUPTED;
+	}
 	pcl = z_erofs_alloc_pcluster(map->m_plen >> PAGE_SHIFT);
 	if (IS_ERR(pcl))
 		return PTR_ERR(pcl);
@@ -789,7 +793,7 @@ static void z_erofs_decompress_kickoff(struct z_erofs_decompressqueue *io,
 	if (atomic_add_return(bios, &io->pending_bios))
 		return;
 	/* Use workqueue decompression for atomic contexts only */
-	if (in_atomic() || irqs_disabled()) {
+	if (!in_task() || irqs_disabled() || rcu_read_lock_any_held()) {
 		queue_work(z_erofs_workqueue, &io->u.work);
 		return;
 	}

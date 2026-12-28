@@ -76,6 +76,8 @@ static int ib_mt_slots;
 static unsigned long ib_slot_mask;
 
 static struct ib_device_cfg ib_devices[IB_MAX_DEVICE];
+static u32 ib_active_vals[IB_MAX_DEVICE][IB_MAX_RES];
+static bool ib_active_mask[IB_MAX_DEVICE];
 static DEFINE_MUTEX(ib_hw_lock);
 static DEFINE_SPINLOCK(ib_input_lock);
 
@@ -105,14 +107,13 @@ static void ib_apply_hmp_locked(int boost)
 		sched_set_boost(arg);
 }
 
-static void ib_apply_resources(const u32 *vals)
+static void ib_apply_resources_locked(const u32 *vals)
 {
 	u32 cpu_freq = vals[IB_RES_CPU];
 	u32 ddr_val = vals[IB_RES_DDR];
 	u32 hmp_val = vals[IB_RES_HMP];
 	u32 lpm_val = vals[IB_RES_LPM];
 
-	mutex_lock(&ib_hw_lock);
 	set_freq_limit(DVFS_TOUCH_ID, cpu_freq ? (int)cpu_freq : -1);
 	devfreq_set_ib_min_freq(IB_DDR_DEV_NAME, ib_ddr_mhz_to_bw(ddr_val));
 	ib_apply_hmp_locked((int)hmp_val);
@@ -123,14 +124,36 @@ static void ib_apply_resources(const u32 *vals)
 		else
 			pm_qos_update_request(&ib_lpm_qos_req, PM_QOS_DEFAULT_VALUE);
 	}
-	mutex_unlock(&ib_hw_lock);
 }
 
-static void ib_release_all(void)
+static void ib_update_device_resources(enum ib_device_type type, const u32 *vals)
 {
-	static const u32 zero_vals[IB_MAX_RES] = { 0 };
+	u32 agg[IB_MAX_RES] = { 0 };
+	int i, r;
 
-	ib_apply_resources(zero_vals);
+	if (type >= IB_MAX_DEVICE)
+		return;
+
+	mutex_lock(&ib_hw_lock);
+	if (vals) {
+		ib_active_mask[type] = true;
+		for (r = 0; r < IB_MAX_RES; r++)
+			ib_active_vals[type][r] = vals[r];
+	} else {
+		ib_active_mask[type] = false;
+		memset(ib_active_vals[type], 0, sizeof(ib_active_vals[type]));
+	}
+
+	for (i = 0; i < IB_MAX_DEVICE; i++) {
+		if (!ib_active_mask[i])
+			continue;
+		for (r = 0; r < IB_MAX_RES; r++) {
+			if (ib_active_vals[i][r] > agg[r])
+				agg[r] = ib_active_vals[i][r];
+		}
+	}
+	ib_apply_resources_locked(agg);
+	mutex_unlock(&ib_hw_lock);
 }
 
 static void ib_head_work_fn(struct work_struct *work)
@@ -140,12 +163,12 @@ static void ib_head_work_fn(struct work_struct *work)
 
 	mutex_lock(&cfg->lock);
 	if (cfg->active && cfg->tail_time_ms > 0) {
-		ib_apply_resources(cfg->tail_vals);
+		ib_update_device_resources(cfg->type, cfg->tail_vals);
 		queue_delayed_work(ib_wq, &cfg->tail_work,
 				   msecs_to_jiffies(cfg->tail_time_ms));
 	} else {
 		cfg->active = false;
-		ib_release_all();
+		ib_update_device_resources(cfg->type, NULL);
 	}
 	mutex_unlock(&cfg->lock);
 }
@@ -157,7 +180,7 @@ static void ib_tail_work_fn(struct work_struct *work)
 
 	mutex_lock(&cfg->lock);
 	cfg->active = false;
-	ib_release_all();
+	ib_update_device_resources(cfg->type, NULL);
 	mutex_unlock(&cfg->lock);
 }
 
@@ -180,17 +203,17 @@ static void ib_trigger_device(enum ib_device_type type, enum ib_event_state stat
 		mutex_lock(&cfg->lock);
 		if (!READ_ONCE(ib_enable_event) || READ_ONCE(ib_mode_state) == 1) {
 			cfg->active = false;
-			ib_release_all();
+			ib_update_device_resources(cfg->type, NULL);
 			mutex_unlock(&cfg->lock);
 			return;
 		}
 		cfg->active = true;
 		if (cfg->head_time_ms > 0) {
-			ib_apply_resources(cfg->head_vals);
+			ib_update_device_resources(cfg->type, cfg->head_vals);
 			queue_delayed_work(ib_wq, &cfg->head_work,
 					   msecs_to_jiffies(cfg->head_time_ms));
 		} else if (cfg->tail_time_ms > 0) {
-			ib_apply_resources(cfg->tail_vals);
+			ib_update_device_resources(cfg->type, cfg->tail_vals);
 			queue_delayed_work(ib_wq, &cfg->tail_work,
 					   msecs_to_jiffies(cfg->tail_time_ms));
 		} else {
@@ -203,12 +226,12 @@ static void ib_trigger_device(enum ib_device_type type, enum ib_event_state stat
 		mutex_lock(&cfg->lock);
 		if (cfg->active && cfg->tail_time_ms > 0 &&
 		    READ_ONCE(ib_enable_event) && READ_ONCE(ib_mode_state) != 1) {
-			ib_apply_resources(cfg->tail_vals);
+			ib_update_device_resources(cfg->type, cfg->tail_vals);
 			queue_delayed_work(ib_wq, &cfg->tail_work,
 					   msecs_to_jiffies(cfg->tail_time_ms));
 		} else {
 			cfg->active = false;
-			ib_release_all();
+			ib_update_device_resources(cfg->type, NULL);
 		}
 		mutex_unlock(&cfg->lock);
 	}
@@ -256,6 +279,7 @@ static void ib_schedule_trigger(enum ib_device_type type,
 
 static void ib_cancel_and_release_all(void)
 {
+	static const u32 zero_vals[IB_MAX_RES] = { 0 };
 	int i;
 
 	for (i = 0; i < IB_MAX_DEVICE; i++) {
@@ -266,7 +290,11 @@ static void ib_cancel_and_release_all(void)
 		ib_devices[i].active = false;
 		mutex_unlock(&ib_devices[i].lock);
 	}
-	ib_release_all();
+	mutex_lock(&ib_hw_lock);
+	memset(ib_active_mask, 0, sizeof(ib_active_mask));
+	memset(ib_active_vals, 0, sizeof(ib_active_vals));
+	ib_apply_resources_locked(zero_vals);
+	mutex_unlock(&ib_hw_lock);
 }
 
 static void ib_input_event(struct input_handle *handle,

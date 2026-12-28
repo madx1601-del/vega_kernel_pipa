@@ -182,8 +182,8 @@ static void cflm_apply_locked(void)
 	if (eff_min > eff_max)
 		eff_min = eff_max;
 
-	cflm_eff_min = eff_min;
-	cflm_eff_max = eff_max;
+	WRITE_ONCE(cflm_eff_min, eff_min);
+	WRITE_ONCE(cflm_eff_max, eff_max);
 
 	mutex_unlock(&cflm_mutex);
 	get_online_cpus();

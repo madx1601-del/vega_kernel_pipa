@@ -3888,9 +3888,6 @@ int blk_pre_runtime_suspend(struct request_queue *q)
 	percpu_ref_switch_to_atomic_sync(&q->q_usage_counter);
 	if (percpu_ref_is_zero(&q->q_usage_counter))
 		ret = 0;
-	/* Switch q_usage_counter back to its non-frozen per-cpu state. */
-	blk_mq_unfreeze_queue(q);
-	percpu_ref_switch_to_percpu(&q->q_usage_counter);
 
 	spin_lock_irq(q->queue_lock);
 	if (ret < 0)
@@ -3901,6 +3898,9 @@ int blk_pre_runtime_suspend(struct request_queue *q)
 
 	if (ret)
 		blk_clear_pm_only(q);
+
+	/* Switch q_usage_counter back to its non-frozen per-cpu state. */
+	blk_mq_unfreeze_queue(q);
 
 	return ret;
 }

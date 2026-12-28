@@ -440,8 +440,10 @@ static inline int blk_iolatency_init(struct request_queue *q) { return 0; }
 #ifdef CONFIG_PM
 static inline void blk_pm_request_resume(struct request_queue *q)
 {
-	if (q->mq_ops && q->dev && (q->rpm_status == RPM_SUSPENDED ||
-				    q->rpm_status == RPM_SUSPENDING))
+	enum rpm_status status = READ_ONCE(q->rpm_status);
+
+	if (q->mq_ops && q->dev && (status == RPM_SUSPENDED ||
+				    status == RPM_SUSPENDING))
 		pm_request_resume(q->dev);
 }
 

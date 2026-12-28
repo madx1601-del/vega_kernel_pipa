@@ -8653,12 +8653,14 @@ static int ufshcd_set_low_vcc_level(struct ufs_hba *hba,
  */
 static inline void ufshcd_blk_pm_runtime_init(struct scsi_device *sdev)
 {
-	scsi_autopm_get_device(sdev);
+	int err = scsi_autopm_get_device(sdev);
+
 	blk_pm_runtime_init(sdev->request_queue, &sdev->sdev_gendev);
 	if (sdev->use_rpm_auto && sdev->autosuspend_delay >= 0)
 		pm_runtime_set_autosuspend_delay(&sdev->sdev_gendev,
 						 sdev->autosuspend_delay);
-	scsi_autopm_put_device(sdev);
+	if (!err)
+		scsi_autopm_put_device(sdev);
 }
 
 static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)

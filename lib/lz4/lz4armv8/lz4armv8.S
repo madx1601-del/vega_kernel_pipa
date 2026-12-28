@@ -41,13 +41,8 @@
 #define save_dst		x15
 #define save_src		x16
 #define offset_src_ptr		x17
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
 #define w_tmp_match_length	w6
 #define tmp_match_length	x6
-#else
-#define w_tmp_match_length	w18
-#define tmp_match_length	x18
-#endif
 
 /* x3 >= x4 src overflow */
 .macro check_src_overflow
@@ -196,14 +191,16 @@
 
 11:
 	/* Copy_offset_lt_32: */
+	cmp	offset, #16
+	b.hs	111f
 	ldr	q1, [copy_from_ptr]
 	add	tmp, permtable_addr, offset, lsl #5
 	ldp	q2, q3, [tmp]
 	tbl	v0.16b, {v1.16b}, v2.16b
 	tbl	v1.16b, {v1.16b}, v3.16b
-	cmp     offset , #16
-	b.lo    12f
-	ldp     q0, q1, [copy_from_ptr]
+	b	12f
+111:
+	ldp	q0, q1, [copy_from_ptr]
 
 12:
 	/* Copy_match_perm: */

@@ -1079,6 +1079,7 @@ struct request_queue *blk_alloc_queue_node(gfp_t gfp_mask, int node_id,
 	queue_flag_set_unlocked(QUEUE_FLAG_BYPASS, q);
 
 	init_waitqueue_head(&q->mq_freeze_wq);
+	mutex_init(&q->mq_freeze_lock);
 
 	/*
 	 * Init percpu_ref in atomic mode so that it's faster to shutdown.
@@ -3887,8 +3888,9 @@ int blk_pre_runtime_suspend(struct request_queue *q)
 	percpu_ref_switch_to_atomic_sync(&q->q_usage_counter);
 	if (percpu_ref_is_zero(&q->q_usage_counter))
 		ret = 0;
-	/* Switch q_usage_counter back to its non-frozen state. */
+	/* Switch q_usage_counter back to its non-frozen per-cpu state. */
 	blk_mq_unfreeze_queue(q);
+	percpu_ref_switch_to_percpu(&q->q_usage_counter);
 
 	spin_lock_irq(q->queue_lock);
 	if (ret < 0)

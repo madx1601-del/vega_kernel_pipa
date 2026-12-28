@@ -1,3 +1,4 @@
+#include <linux/atomic.h>
 #include <linux/fs.h>
 #include <linux/jump_label.h>
 #include <linux/mm.h>
@@ -27,6 +28,8 @@ extern struct kprobe *slow_avc_audit_kp;
 
 static struct page *fake_status = NULL;
 static DEFINE_MUTEX(fake_status_init_mutex);
+static DEFINE_MUTEX(sel_hook_mutex);
+static atomic_t ksu_selinux_hide_inited = ATOMIC_INIT(0);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 10, 0)
 extern bool ksu_input_hook __read_mostly __attribute__((weak));
@@ -140,6 +143,10 @@ static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *f
 		}
 	}
 
+	if (unlikely(!orig_sel_open_handle_status ||
+		     orig_sel_open_handle_status == my_sel_open_handle_status))
+		return -EIO;
+
 	return orig_sel_open_handle_status(inode, filp);
 }
 
@@ -198,39 +205,52 @@ out:
 
 static void hook_selinux_status_open(void)
 {
-	if (orig_sel_open_handle_status)
-	return;
-
 	struct file_operations *ops = NULL;
+
+	mutex_lock(&sel_hook_mutex);
+	if (orig_sel_open_handle_status)
+		goto out;
+
 	if (resolve_fops("/sys/fs/selinux/status", &ops)) {
 		pr_err("ksu_selinux_hide: sel_handle_status_ops not found, fake status disabled\n");
-		return;
+		goto out;
 	}
 
 	if (!ops->open) {
 		pr_err("ksu_selinux_hide: sel_handle_status_ops->open is NULL\n");
-		return;
+		goto out;
 	}
-	
+
+	if (ops->open == my_sel_open_handle_status) {
+		pr_warn("ksu_selinux_hide: sel_handle_status_ops->open already hooked\n");
+		goto out;
+	}
+
 	orig_sel_open_handle_status = ops->open;
 	patch_fops_open(ops, my_sel_open_handle_status);
 	pr_info("ksu_selinux_hide: hooked sel_handle_status_ops->open\n");
+out:
+	mutex_unlock(&sel_hook_mutex);
 }
 
 static void unhook_selinux_status_open(void)
 {
-	if (!orig_sel_open_handle_status)
-	return;
-
 	struct file_operations *ops = NULL;
+
+	mutex_lock(&sel_hook_mutex);
+	if (!orig_sel_open_handle_status)
+		goto out;
+
 	if (resolve_fops("/sys/fs/selinux/status", &ops)) {
 		pr_err("ksu_selinux_hide: sel_handle_status_ops not found on unhook\n");
-		return;
-}
+		goto out;
+	}
 
 	patch_fops_open(ops, orig_sel_open_handle_status);
 	orig_sel_open_handle_status = NULL;
 	pr_info("ksu_selinux_hide: unhooked sel_handle_status_ops->open\n");
+out:
+	mutex_unlock(&sel_hook_mutex);
 }
 
 static int selinux_hide_status_feature_get(u64 *value)
@@ -294,6 +314,9 @@ page_ok:
 
 void __init ksu_selinux_hide_init(void)
 {
+	if (atomic_xchg(&ksu_selinux_hide_inited, 1))
+		return;
+
 	if (ksu_register_feature_handler(&selinux_hide_status_handler))
 		pr_err("ksu_selinux_hide: failed to register feature handler\n");
 

@@ -3,6 +3,7 @@
 #include <linux/jump_label.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
@@ -133,6 +134,8 @@ static sel_open_handle_status_fn orig_sel_open_handle_status = NULL;
 
 static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
+	sel_open_handle_status_fn orig;
+
 	if (likely(test_thread_flag(TIF_SECCOMP) &&
 	current_uid().val >= 10000 &&
 		   ksu_selinux_hide_is_enabled)) {
@@ -143,11 +146,11 @@ static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *f
 		}
 	}
 
-	if (unlikely(!orig_sel_open_handle_status ||
-		     orig_sel_open_handle_status == my_sel_open_handle_status))
+	orig = READ_ONCE(orig_sel_open_handle_status);
+	if (unlikely(!orig || orig == my_sel_open_handle_status))
 		return -EIO;
 
-	return orig_sel_open_handle_status(inode, filp);
+	return orig(inode, filp);
 }
 
 #define FORCE_VOLATILE(x) *(volatile typeof(x) *)&(x)
@@ -226,7 +229,7 @@ static void hook_selinux_status_open(void)
 		goto out;
 	}
 
-	orig_sel_open_handle_status = ops->open;
+	WRITE_ONCE(orig_sel_open_handle_status, ops->open);
 	patch_fops_open(ops, my_sel_open_handle_status);
 	pr_info("ksu_selinux_hide: hooked sel_handle_status_ops->open\n");
 out:
@@ -236,9 +239,11 @@ out:
 static void unhook_selinux_status_open(void)
 {
 	struct file_operations *ops = NULL;
+	sel_open_handle_status_fn orig;
 
 	mutex_lock(&sel_hook_mutex);
-	if (!orig_sel_open_handle_status)
+	orig = READ_ONCE(orig_sel_open_handle_status);
+	if (!orig)
 		goto out;
 
 	if (resolve_fops("/sys/fs/selinux/status", &ops)) {
@@ -246,8 +251,9 @@ static void unhook_selinux_status_open(void)
 		goto out;
 	}
 
-	patch_fops_open(ops, orig_sel_open_handle_status);
-	orig_sel_open_handle_status = NULL;
+	patch_fops_open(ops, orig);
+	synchronize_rcu();
+	WRITE_ONCE(orig_sel_open_handle_status, NULL);
 	pr_info("ksu_selinux_hide: unhooked sel_handle_status_ops->open\n");
 out:
 	mutex_unlock(&sel_hook_mutex);

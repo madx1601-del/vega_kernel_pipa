@@ -659,7 +659,7 @@ static void ssg_prepare_request(struct request *rq, struct bio *bio)
 		rqi->blkg = NULL;
 
 		rcu_read_lock();
-		blkg = blkg_lookup(css_to_blkcg(blkcg_css()), rq->q);
+		blkg = ssg_blkcg_lookup(rq->q, bio);
 		if (blkg && blkg_try_get(blkg)) {
 			rqi->blkg = blkg;
 			ssg_blkcg_inc_rq(blkg);
@@ -685,8 +685,12 @@ static void ssg_finish_request(struct request *rq)
 		spin_lock_irqsave(&ssg->zone_lock, flags);
 		blk_req_zone_write_unlock(rq);
 		if (!list_empty(&ssg->fifo_list[RQ_TYPE_WRITE]) ||
-		    !list_empty(&ssg->fifo_list[RQ_TYPE_BOOST]))
-			blk_mq_sched_mark_restart_hctx(rq->mq_hctx);
+		    !list_empty(&ssg->fifo_list[RQ_TYPE_BOOST])) {
+			struct blk_mq_hw_ctx *hctx;
+
+			hctx = blk_mq_map_queue(q, rq->mq_ctx->cpu);
+			blk_mq_sched_mark_restart_hctx(hctx);
+		}
 		spin_unlock_irqrestore(&ssg->zone_lock, flags);
 	}
 

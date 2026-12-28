@@ -98,6 +98,11 @@ extern void ssg_blkcg_inc_rq(struct blkcg_gq *blkg);
 extern void ssg_blkcg_dec_rq(struct blkcg_gq *blkg);
 extern bool ssg_blkcg_check_boost(struct blkcg_gq *blkg);
 extern bool ssg_blkcg_is_boosted(struct request_queue *q);
+static inline struct blkcg_gq *ssg_blkcg_lookup(struct request_queue *q,
+						struct bio *bio)
+{
+	return blkg_lookup(bio_blkcg(bio), q);
+}
 #else
 static inline int ssg_blkcg_init(void)
 {
@@ -142,6 +147,12 @@ static inline bool ssg_blkcg_check_boost(struct blkcg_gq *blkg)
 static inline bool ssg_blkcg_is_boosted(struct request_queue *q)
 {
 	return false;
+}
+
+static inline struct blkcg_gq *ssg_blkcg_lookup(struct request_queue *q,
+						struct bio *bio)
+{
+	return NULL;
 }
 #endif
 

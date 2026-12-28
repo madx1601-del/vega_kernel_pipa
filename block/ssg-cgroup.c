@@ -156,7 +156,7 @@ unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
 	unsigned int shallow_depth = 0;
 
 	rcu_read_lock();
-	blkg = blkg_lookup(css_to_blkcg(blkcg_css()), q);
+	blkg = blkg_lookup(bio_blkcg(NULL), q);
 	ssg_blkg = blkg_to_ssg_blkg(blkg);
 	if (ssg_blkg && ssg_blkg->max_available_rqs > 0 &&
 	    atomic_read(&ssg_blkg->current_rqs) >= ssg_blkg->max_available_rqs)
@@ -228,7 +228,7 @@ bool ssg_blkcg_is_boosted(struct request_queue *q)
 	bool boosted;
 
 	rcu_read_lock();
-	blkg = blkg_lookup(css_to_blkcg(blkcg_css()), q);
+	blkg = blkg_lookup(bio_blkcg(NULL), q);
 	boosted = ssg_blkcg_check_boost(blkg);
 	rcu_read_unlock();
 

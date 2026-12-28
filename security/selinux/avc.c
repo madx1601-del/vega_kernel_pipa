@@ -796,8 +796,7 @@ noinline int slow_avc_audit(struct selinux_state *state,
 	a->selinux_audit_data = &sad;
 
 #ifdef CONFIG_PROC_AVC
-	if (!result)
-		sec_proc_avc_record(state, ssid, tsid, tclass, audited, result);
+	sec_proc_avc_record(state, ssid, tsid, tclass, audited, result);
 #endif
 	common_lsm_audit(a, avc_audit_pre_callback, avc_audit_post_callback);
 	return 0;
@@ -1271,18 +1270,27 @@ static void sec_proc_avc_record(struct selinux_state *state,
 	if (tclass > 0 && tclass < ARRAY_SIZE(secclass_map))
 		tclass_name = secclass_map[tclass - 1].name;
 
-	if (security_sid_to_context(state, ssid, &scontext, &slen))
-		scontext = NULL;
-	if (security_sid_to_context(state, tsid, &tcontext, &tlen))
-		tcontext = NULL;
+	if (!in_irq() && !in_nmi()) {
+		if (security_sid_to_context(state, ssid, &scontext, &slen))
+			scontext = NULL;
+		if (security_sid_to_context(state, tsid, &tcontext, &tlen))
+			tcontext = NULL;
+	}
 
-	n = scnprintf(line, sizeof(line),
-		      "avc: denied (0x%x) scontext=%s tcontext=%s tclass=%s permissive=%u\n",
-		      audited,
-		      scontext ? scontext : "unknown",
-		      tcontext ? tcontext : "unknown",
-		      tclass_name,
-		      result ? 0 : 1);
+	if (scontext || tcontext) {
+		n = scnprintf(line, sizeof(line),
+			      "avc: denied (0x%x) scontext=%s tcontext=%s tclass=%s permissive=%u\n",
+			      audited,
+			      scontext ? scontext : "unknown",
+			      tcontext ? tcontext : "unknown",
+			      tclass_name,
+			      result ? 0 : 1);
+	} else {
+		n = scnprintf(line, sizeof(line),
+			      "avc: denied (0x%x) ssid=%u tsid=%u tclass=%s permissive=%u\n",
+			      audited, ssid, tsid, tclass_name,
+			      result ? 0 : 1);
+	}
 
 	kfree(scontext);
 	kfree(tcontext);

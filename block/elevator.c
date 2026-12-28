@@ -1000,7 +1000,7 @@ int elevator_init_mq(struct request_queue *q)
 		e = elevator_get(q, "bfq", false);
 		if (!e)
 			goto out;
-	} else if (IS_ENABLED(CONFIG_IOSCHED_SSG)) {
+	} else if (IS_ENABLED(CONFIG_MQ_IOSCHED_SSG)) {
 		e = elevator_get(q, "ssg", false);
 		if (!e)
 			goto out;

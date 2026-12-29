@@ -570,10 +570,11 @@ static void blk_pm_requeue_request(struct request *rq)
 static void blk_pm_add_request(struct request_queue *q, struct request *rq)
 {
 	if (q->dev && !(rq->rq_flags & RQF_PM)) {
+		enum rpm_status status = READ_ONCE(q->rpm_status);
+
 		rq->rq_flags |= RQF_PM_ADDED;
 		if (q->nr_pending++ == 0 &&
-		    (q->rpm_status == RPM_SUSPENDED ||
-		     q->rpm_status == RPM_SUSPENDING))
+		    (status == RPM_SUSPENDED || status == RPM_SUSPENDING))
 			pm_request_resume(q->dev);
 	}
 }

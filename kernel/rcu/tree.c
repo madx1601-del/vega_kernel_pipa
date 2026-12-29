@@ -3595,10 +3595,12 @@ kfree_rcu_shrink_count(struct shrinker *shrink, struct shrink_control *sc)
 	/* Snapshot count of all CPUs */
 	for_each_possible_cpu(cpu) {
 		struct kfree_rcu_cpu *krcp = per_cpu_ptr(&krc, cpu);
+		unsigned long cnt;
 
-		count += READ_ONCE(krcp->count);
-		count += READ_ONCE(krcp->nr_bkv_objs);
-		atomic_set(&krcp->backoff_page_cache_fill, 1);
+		cnt = READ_ONCE(krcp->count) + READ_ONCE(krcp->nr_bkv_objs);
+		count += cnt;
+		if (cnt)
+			atomic_set(&krcp->backoff_page_cache_fill, 1);
 	}
 
 	return count == 0 ? SHRINK_EMPTY : count;

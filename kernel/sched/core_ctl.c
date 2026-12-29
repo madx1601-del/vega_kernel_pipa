@@ -1348,7 +1348,7 @@ static int cluster_init(const struct cpumask *mask)
 	struct cluster_data *cluster;
 	struct cpu_data *state;
 	unsigned int cpu;
-	struct sched_param param = { .sched_priority = MAX_RT_PRIO-1 };
+	struct sched_param param = { .sched_priority = MAX_RT_PRIO-2 };
 
 	if (find_cluster_by_first_cpu(first_cpu))
 		return 0;

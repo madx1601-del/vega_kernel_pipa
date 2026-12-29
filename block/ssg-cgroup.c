@@ -108,9 +108,10 @@ static void ssg_blkg_set_shallow_depth(struct blkcg_gq *blkg,
 	ratio = ssg_blkcg->max_available_ratio;
 	spin_unlock_irqrestore(&ssg_blkcg->lock, flags);
 
-	ssg_blkg->max_available_rqs = depth * ratio / 100U;
-	ssg_blkg->shallow_depth =
-		max_t(unsigned int, 1, ssg_blkg->max_available_rqs / map_nr);
+	WRITE_ONCE(ssg_blkg->max_available_rqs, depth * ratio / 100U);
+	WRITE_ONCE(ssg_blkg->shallow_depth,
+		max_t(unsigned int, 1,
+		      READ_ONCE(ssg_blkg->max_available_rqs) / map_nr));
 }
 
 static struct blkg_policy_data *ssg_blkcg_pd_alloc(gfp_t gfp, int node)
@@ -158,9 +159,13 @@ unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
 	rcu_read_lock();
 	blkg = blkg_lookup(bio_blkcg(NULL), q);
 	ssg_blkg = blkg_to_ssg_blkg(blkg);
-	if (ssg_blkg && ssg_blkg->max_available_rqs > 0 &&
-	    atomic_read(&ssg_blkg->current_rqs) >= ssg_blkg->max_available_rqs)
-		shallow_depth = ssg_blkg->shallow_depth;
+	if (ssg_blkg) {
+		int max_rqs = READ_ONCE(ssg_blkg->max_available_rqs);
+
+		if (max_rqs > 0 &&
+		    atomic_read(&ssg_blkg->current_rqs) >= max_rqs)
+			shallow_depth = READ_ONCE(ssg_blkg->shallow_depth);
+	}
 	rcu_read_unlock();
 
 	return shallow_depth;

@@ -540,6 +540,18 @@ config INPUT_UINPUT
 	  To compile this driver as a module, choose M here: the
 	  module will be called uinput.
 
+config INPUT_SEC_TOUCHPAD
+	tristate "Samsung DeX virtual touchpad input device"
+	help
+	  Say Y here to expose an internal BUS_VIRTUAL multi-touch touchpad
+	  named "sec_touchpad" (/dev/input/eventX) used by Samsung One UI
+	  InputDispatcher for tablet-as-touchpad input in Wireless/Wired DeX.
+
+	  Idle overhead is zero when nothing writes to the event node.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called sec_touchpad.
+
 config INPUT_SGI_BTNS
 	tristate "SGI Indy/O2 volume button interface"
 	depends on SGI_IP22 || SGI_IP32

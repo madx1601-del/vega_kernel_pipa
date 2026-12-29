@@ -131,6 +131,7 @@ out:
 typedef int (*sel_open_handle_status_fn)(struct inode *inode,
 					 struct file *filp);
 static sel_open_handle_status_fn orig_sel_open_handle_status = NULL;
+static bool sel_status_hooked = false;
 
 static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
@@ -141,7 +142,7 @@ static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *f
 		   ksu_selinux_hide_is_enabled)) {
 		struct page *data = READ_ONCE(fake_status);
 		if (data) {
-			filp->private_data = page_address(data);
+			filp->private_data = data;
 			return 0;
 		}
 	}
@@ -209,9 +210,10 @@ out:
 static void hook_selinux_status_open(void)
 {
 	struct file_operations *ops = NULL;
+	int ret;
 
 	mutex_lock(&sel_hook_mutex);
-	if (orig_sel_open_handle_status)
+	if (sel_status_hooked)
 		goto out;
 
 	if (resolve_fops("/sys/fs/selinux/status", &ops)) {
@@ -226,11 +228,19 @@ static void hook_selinux_status_open(void)
 
 	if (ops->open == my_sel_open_handle_status) {
 		pr_warn("ksu_selinux_hide: sel_handle_status_ops->open already hooked\n");
+		sel_status_hooked = true;
 		goto out;
 	}
 
-	WRITE_ONCE(orig_sel_open_handle_status, ops->open);
-	patch_fops_open(ops, my_sel_open_handle_status);
+	if (!READ_ONCE(orig_sel_open_handle_status))
+		WRITE_ONCE(orig_sel_open_handle_status, ops->open);
+
+	ret = patch_fops_open(ops, my_sel_open_handle_status);
+	if (ret) {
+		pr_err("ksu_selinux_hide: failed to patch sel_handle_status_ops->open: %d\n", ret);
+		goto out;
+	}
+	sel_status_hooked = true;
 	pr_info("ksu_selinux_hide: hooked sel_handle_status_ops->open\n");
 out:
 	mutex_unlock(&sel_hook_mutex);
@@ -240,10 +250,11 @@ static void unhook_selinux_status_open(void)
 {
 	struct file_operations *ops = NULL;
 	sel_open_handle_status_fn orig;
+	int ret;
 
 	mutex_lock(&sel_hook_mutex);
 	orig = READ_ONCE(orig_sel_open_handle_status);
-	if (!orig)
+	if (!sel_status_hooked || !orig)
 		goto out;
 
 	if (resolve_fops("/sys/fs/selinux/status", &ops)) {
@@ -251,9 +262,13 @@ static void unhook_selinux_status_open(void)
 		goto out;
 	}
 
-	patch_fops_open(ops, orig);
+	ret = patch_fops_open(ops, orig);
+	if (ret) {
+		pr_err("ksu_selinux_hide: failed to restore sel_handle_status_ops->open: %d\n", ret);
+		goto out;
+	}
+	sel_status_hooked = false;
 	synchronize_rcu();
-	WRITE_ONCE(orig_sel_open_handle_status, NULL);
 	pr_info("ksu_selinux_hide: unhooked sel_handle_status_ops->open\n");
 out:
 	mutex_unlock(&sel_hook_mutex);

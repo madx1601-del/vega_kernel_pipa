@@ -2350,8 +2350,18 @@ submit_and_realloc:
 					page->index, for_write);
 			if (IS_ERR(bio)) {
 				ret = PTR_ERR(bio);
-				f2fs_decompress_end_io(dic, ret, true);
-				f2fs_put_dnode(&dn);
+				/*
+				 * Defer rpage unlocking and dic release to the
+				 * last remaining page so any earlier submitted
+				 * bios complete cleanly without premature
+				 * unlock or dic leak.
+				 */
+				WRITE_ONCE(dic->failed, true);
+				if (atomic_sub_and_test(cc->nr_cpages - i,
+							&dic->remaining_pages))
+					f2fs_decompress_cluster(dic, true);
+				if (from_dnode)
+					f2fs_put_dnode(&dn);
 				*bio_ret = NULL;
 				return ret;
 			}

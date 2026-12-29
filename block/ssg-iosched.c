@@ -150,6 +150,8 @@ static void ssg_request_merged(struct request_queue *q, struct request *req,
 static void ssg_merged_requests(struct request_queue *q, struct request *req,
 				struct request *next)
 {
+	struct ssg_data *ssg = q->elevator->elevator_data;
+
 	/*
 	 * if next expires before rq, assign its expire time to rq
 	 * and move into next position (next will be deleted) in fifo

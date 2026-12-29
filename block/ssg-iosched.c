@@ -157,7 +157,8 @@ static void ssg_merged_requests(struct request_queue *q, struct request *req,
 	if (!list_empty(&req->queuelist) && !list_empty(&next->queuelist)) {
 		if (time_before((unsigned long)next->fifo_time,
 				(unsigned long)req->fifo_time)) {
-			list_move(&req->queuelist, &next->queuelist);
+			if (ssg_rq_type(ssg, req) == ssg_rq_type(ssg, next))
+				list_move(&req->queuelist, &next->queuelist);
 			req->fifo_time = next->fifo_time;
 		}
 	}

@@ -560,11 +560,25 @@ static int ssg_request_merge(struct request_queue *q, struct request **rq,
 	struct ssg_data *ssg = q->elevator->elevator_data;
 	sector_t sector = bio_end_sector(bio);
 	struct request *__rq;
+	bool boosted;
 
 	if (!ssg->front_merges)
 		return ELEVATOR_NO_MERGE;
 
-	__rq = elv_rb_find(ssg_rb_root(ssg, bio_data_dir(bio)), sector);
+	rcu_read_lock();
+	boosted = ssg_blkcg_check_boost(ssg_blkcg_lookup(q, bio));
+	rcu_read_unlock();
+
+	if (boosted)
+		__rq = elv_rb_find(ssg_rb_root(ssg, RQ_TYPE_BOOST), sector);
+	else
+		__rq = elv_rb_find(ssg_rb_root(ssg, bio_data_dir(bio)), sector);
+
+	if (!__rq)
+		__rq = elv_rb_find(ssg_rb_root(ssg,
+				boosted ? bio_data_dir(bio) : RQ_TYPE_BOOST),
+				sector);
+
 	if (__rq) {
 		BUG_ON(sector != blk_rq_pos(__rq));
 

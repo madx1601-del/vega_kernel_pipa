@@ -26,6 +26,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
@@ -390,6 +391,9 @@ static int ib_input_connect(struct input_handler *handler,
 {
 	struct input_handle *handle;
 	int err;
+
+	if (dev->name && !strcmp(dev->name, "sec_touchpad"))
+		return -ENODEV;
 
 	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
 	if (!handle)

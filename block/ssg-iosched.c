@@ -176,9 +176,6 @@ static void ssg_move_request(struct ssg_data *ssg, struct request *rq)
 {
 	const int rq_type = ssg_rq_type(ssg, rq);
 
-	ssg->next_rq[RQ_TYPE_READ] = NULL;
-	ssg->next_rq[RQ_TYPE_WRITE] = NULL;
-	ssg->next_rq[RQ_TYPE_BOOST] = NULL;
 	ssg->next_rq[rq_type] = ssg_latter_request(rq);
 
 	/*
@@ -333,8 +330,11 @@ dispatch_find_request:
 		rq = next_rq;
 	}
 
-	if (!rq)
+	if (!rq) {
+		if (rq_type == RQ_TYPE_BOOST && (reads || writes))
+			goto dispatch_normal;
 		return NULL;
+	}
 
 	ssg_move_request(ssg, rq);
 done:
@@ -448,7 +448,7 @@ static unsigned int ssg_tgroup_shallow_depth(struct blk_mq_alloc_data *data)
 
 	depth = READ_ONCE(ssg->rq_info_depth);
 	for (i = 0; i < depth; i++)
-		if (tgid == ssg->rq_info[i].tgid)
+		if (tgid == READ_ONCE(ssg->rq_info[i].tgid))
 			tgroup_rqs++;
 
 	if (tgroup_rqs < ssg->max_tgroup_rqs)
@@ -507,7 +507,7 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 {
 	struct ssg_data *ssg;
 	struct elevator_queue *eq;
-	int i;
+	int i, ret;
 
 	eq = elevator_alloc(q, e);
 	if (!eq)
@@ -548,7 +548,13 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 	spin_lock_init(&ssg->zone_lock);
 	INIT_LIST_HEAD(&ssg->dispatch);
 
-	ssg->cg_active = (ssg_blkcg_activate(q) == 0);
+	ret = ssg_blkcg_activate(q);
+	if (ret) {
+		pr_warn("ssg: failed to activate blkcg policy (%d)\n", ret);
+		ssg->cg_active = false;
+	} else {
+		ssg->cg_active = true;
+	}
 
 	q->elevator = eq;
 	return 0;

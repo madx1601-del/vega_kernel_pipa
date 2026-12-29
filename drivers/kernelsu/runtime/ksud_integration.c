@@ -1,3 +1,4 @@
+#include <linux/atomic.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/task_work.h>
@@ -149,10 +150,8 @@ static int __maybe_unused count(struct user_arg_ptr argv, int max)
 static void on_post_fs_data_cbfun(struct callback_head *cb)
 {
 	on_post_fs_data();
+	kfree(cb);
 }
-
-static struct callback_head on_post_fs_data_cb = { .func =
-							on_post_fs_data_cbfun };
 
 static bool check_argv(struct user_arg_ptr argv, int index,
 		       const char *expected, char *buf, size_t buf_len)
@@ -196,13 +195,13 @@ int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
 	struct filename *filename;
 
 	static const char app_process[] = "/system/bin/app_process";
-	static bool first_zygote = true;
+	static atomic_t first_zygote = ATOMIC_INIT(1);
 
 	/* This applies to versions Android 10+ */
 	static const char system_bin_init[] = "/system/bin/init";
 	/* This applies to versions between Android 6 ~ 9  */
 	static const char old_system_init[] = "/init";
-	static bool init_second_stage_executed = false;
+	static atomic_t init_second_stage_executed = ATOMIC_INIT(0);
 
 	if (!filename_ptr)
 		return 0;
@@ -216,8 +215,9 @@ int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
 				sizeof(system_bin_init) - 1) &&
 			argv)) {
 		char buf[16];
-		if (!init_second_stage_executed &&
-		    check_argv(*argv, 1, "second_stage", buf, sizeof(buf))) {
+		if (!atomic_read(&init_second_stage_executed) &&
+		    check_argv(*argv, 1, "second_stage", buf, sizeof(buf)) &&
+		    atomic_cmpxchg(&init_second_stage_executed, 0, 1) == 0) {
 			pr_info("/system/bin/init second_stage executed\n");
 			struct callback_head *cb = kzalloc(sizeof(*cb), GFP_ATOMIC);
 			if (cb) {
@@ -230,21 +230,20 @@ int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
 				pr_warn(
 					"ksu_initialize_selinux failed to allocate task work\n");
 			}
-			init_second_stage_executed = true;
 		}
 	} else if (unlikely(!memcmp(filename->name, old_system_init,
 					sizeof(old_system_init) - 1) &&
 				argv)) {
 		char buf[16];
-		if (!init_second_stage_executed &&
-		    check_argv(*argv, 1, "--second-stage", buf, sizeof(buf))) {
+		if (!atomic_read(&init_second_stage_executed) &&
+		    check_argv(*argv, 1, "--second-stage", buf, sizeof(buf)) &&
+		    atomic_cmpxchg(&init_second_stage_executed, 0, 1) == 0) {
 			/* This applies to versions between Android 6 ~ 7 */
 			pr_info("/init second_stage executed\n");
 			apply_kernelsu_rules();
 			setup_ksu_cred();
-			init_second_stage_executed = true;
 		} else if (count(*argv, MAX_ARG_STRINGS) == 1 &&
-			   !init_second_stage_executed && envp) {
+			   !atomic_read(&init_second_stage_executed) && envp) {
 			/* This applies to versions between Android 8 ~ 9  */
 			int envc = count(*envp, MAX_ARG_STRINGS);
 			if (envc > 0) {
@@ -269,30 +268,45 @@ int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
 					// Check if the environment variable name and value are matching
 					if (!strcmp(env_name, "INIT_SECOND_STAGE") &&
 					    (!strcmp(env_value, "1") ||
-					     !strcmp(env_value, "true"))) {
+					     !strcmp(env_value, "true")) &&
+					    atomic_cmpxchg(&init_second_stage_executed, 0, 1) == 0) {
 						pr_info("/init second_stage executed\n");
 						apply_kernelsu_rules();
 						setup_ksu_cred();
-						init_second_stage_executed = true;
 					}
 				}
 			}
 		}
 	}
 
-	if (unlikely(first_zygote && !memcmp(filename->name, app_process,
+	if (unlikely(atomic_read(&first_zygote) &&
+		     !memcmp(filename->name, app_process,
 			     sizeof(app_process) - 1) && argv)) {
 		char buf[16];
-		if (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf))) {
+		if (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf)) &&
+		    atomic_cmpxchg(&first_zygote, 1, 0) == 1) {
+			struct callback_head *cb;
+
 			pr_info("exec zygote, /data prepared, second_stage: %d\n",
-				init_second_stage_executed);
-			rcu_read_lock();
-			struct task_struct *init_task =
-				rcu_dereference(current->real_parent);
-			if (init_task)
-				task_work_add(init_task, &on_post_fs_data_cb, TWA_RESUME);
-			rcu_read_unlock();
-			first_zygote = false;
+				atomic_read(&init_second_stage_executed));
+			cb = kzalloc(sizeof(*cb), GFP_ATOMIC);
+			if (cb) {
+				struct task_struct *init_task;
+
+				cb->func = on_post_fs_data_cbfun;
+				rcu_read_lock();
+				init_task = rcu_dereference(current->real_parent);
+				if (!init_task ||
+				    task_work_add(init_task, cb, TWA_RESUME)) {
+					rcu_read_unlock();
+					kfree(cb);
+					pr_warn("on_post_fs_data failed to add task work\n");
+				} else {
+					rcu_read_unlock();
+				}
+			} else {
+				pr_warn("on_post_fs_data failed to allocate task work\n");
+			}
 			stop_execve_hook();
 		}
 	}
@@ -842,6 +856,9 @@ void stop_init_rc_hook()
 	bool ret = schedule_work(&stop_init_rc_hook_work);
     pr_info("unregister init_rc_hook kprobe: %d!\n", ret);
 #else
+	if (!ksu_init_rc_hook) {
+		return;
+	}
 	ksu_init_rc_hook = false;
 	pr_info("stop init_rc_hook\n");
 #endif
@@ -853,8 +870,11 @@ void stop_execve_hook()
 	bool ret = schedule_work(&stop_execve_hook_work);
 	pr_info("unregister execve kprobe: %d!\n", ret);
 #else
-	pr_info("stop execve_hook\n");
+	if (!ksu_execveat_hook) {
+		return;
+	}
 	ksu_execveat_hook = false;
+	pr_info("stop execve_hook\n");
 #endif
 }
 

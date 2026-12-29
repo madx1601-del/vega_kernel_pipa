@@ -1610,17 +1610,11 @@ bool kgsl_sharedmem_get_noretry(void)
 static void kgsl_pool_sync_for_device(struct device *dev, struct page *page,
 		size_t size)
 {
-	struct scatterlist sg;
-
 	/* The caller may choose not to specify a device on purpose */
 	if (!dev)
 		return;
 
-	sg_init_table(&sg, 1);
-	sg_set_page(&sg, page, size, 0);
-	sg_dma_address(&sg) = page_to_phys(page);
-
-	dma_sync_sg_for_device(dev, &sg, 1, DMA_BIDIRECTIONAL);
+	dmac_flush_range(page_address(page), page_address(page) + size);
 }
 
 void kgsl_zero_page(struct page *p, unsigned int order,

@@ -478,7 +478,7 @@ void kgsl_pool_free_page(struct page *page)
 		pool = _kgsl_get_pool_from_order(page_order);
 		if (pool && (kgsl_pool_page_count(pool) < pool->max_pages)) {
 			_kgsl_pool_add_dirty(pool, page);
-			if (!IS_ERR_OR_NULL(kgsl_zero_task))
+			if (!IS_ERR_OR_NULL(READ_ONCE(kgsl_zero_task)))
 				wake_up_interruptible(&kgsl_zero_wq);
 			return;
 		}
@@ -676,10 +676,10 @@ void kgsl_init_page_pools(struct platform_device *pdev, struct device *dev)
 
 void kgsl_exit_page_pools(void)
 {
-	if (kgsl_zero_task) {
-		kthread_stop(kgsl_zero_task);
-		kgsl_zero_task = NULL;
-	}
+	struct task_struct *task = xchg(&kgsl_zero_task, NULL);
+
+	if (task)
+		kthread_stop(task);
 
 	/* Release all pages in pools, if any.*/
 	kgsl_pool_reduce(0, true);

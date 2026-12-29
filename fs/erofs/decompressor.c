@@ -96,8 +96,9 @@ static int z_erofs_lz4_prepare_destpages(struct z_erofs_decompress_req *rq,
 }
 
 static void *z_erofs_handle_inplace_io(struct z_erofs_decompress_req *rq,
-			void *inpage, void *out, unsigned int *inputmargin,
-			int *maptype, bool support_0padding)
+			void *inpage, void *out, unsigned int orig_inputsize,
+			unsigned int *inputmargin, int *maptype,
+			bool support_0padding)
 {
 	unsigned int nrpages_in, nrpages_out;
 	unsigned int ofull, oend, inputsize, total, i;
@@ -105,13 +106,14 @@ static void *z_erofs_handle_inplace_io(struct z_erofs_decompress_req *rq,
 	void *src, *tmp;
 
 	inputsize = rq->inputsize;
-	nrpages_in = PAGE_ALIGN(inputsize) >> PAGE_SHIFT;
+	nrpages_in = PAGE_ALIGN(orig_inputsize) >> PAGE_SHIFT;
 	oend = rq->pageofs_out + rq->outputsize;
 	ofull = PAGE_ALIGN(oend);
 	nrpages_out = ofull >> PAGE_SHIFT;
 
 	if (rq->inplace_io) {
 		if (rq->partial_decoding || !support_0padding ||
+		    nrpages_out < nrpages_in ||
 		    ofull - oend < LZ4_DECOMPRESS_INPLACE_MARGIN(inputsize))
 			goto docopy;
 
@@ -169,7 +171,7 @@ docopy:
 
 static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *dst)
 {
-	unsigned int inputmargin;
+	unsigned int inputmargin, orig_inputsize;
 	u8 *out, *headpage, *src;
 	bool support_0padding, dip;
 	int ret, maptype;
@@ -193,14 +195,16 @@ static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *dst)
 		}
 	}
 
+	orig_inputsize = rq->inputsize;
 	rq->inputsize -= inputmargin;
-	src = z_erofs_handle_inplace_io(rq, headpage, dst, &inputmargin,
-					&maptype, support_0padding);
+	src = z_erofs_handle_inplace_io(rq, headpage, dst, orig_inputsize,
+					&inputmargin, &maptype,
+					support_0padding);
 	if (IS_ERR(src))
 		return PTR_ERR(src);
 
 	out = dst + rq->pageofs_out;
-	dip = rq->inplace_io && (maptype == 2 || maptype == 3);
+	dip = rq->inplace_io && (maptype == 3);
 	/* legacy format could compress extra data in a pcluster. */
 	if (rq->partial_decoding || !support_0padding)
 #if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
@@ -238,7 +242,7 @@ static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *dst)
 	if (maptype == 0) {
 		kunmap_atomic(src);
 	} else if (maptype == 1) {
-		vm_unmap_ram(src, PAGE_ALIGN(rq->inputsize) >> PAGE_SHIFT);
+		vm_unmap_ram(src, PAGE_ALIGN(orig_inputsize) >> PAGE_SHIFT);
 	} else if (maptype == 2) {
 		erofs_put_pcpubuf(src);
 	} else if (maptype != 3) {

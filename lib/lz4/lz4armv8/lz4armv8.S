@@ -214,8 +214,6 @@
 	/* Copy_offset_lt_32_loop: */
 	stp	q0, q1, [copy_to_ptr]
 	add	copy_to_ptr, copy_to_ptr, tmp
-	stp	q0, q1, [copy_to_ptr]
-	add	copy_to_ptr, copy_to_ptr, tmp
 	cmp	x0, copy_to_ptr
 	b.hi	13b
 	b	1b

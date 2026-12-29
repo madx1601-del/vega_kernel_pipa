@@ -13,7 +13,17 @@
 
 #define LZ4_MAX_DISTANCE_PAGES	(DIV_ROUND_UP(LZ4_DISTANCE_MAX, PAGE_SIZE) + 1)
 #ifndef LZ4_DECOMPRESS_INPLACE_MARGIN
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+/*
+ * lz4armv8.S loops (13: / 15:) can store up to 31 bytes past the logical write
+ * cursor [x0, x0 + 30], and an LZ4 suffix of length R <= srcsize - 4 can lose
+ * at most ((R - 17) / 255) + 2 bytes to token/length headers. Keep >= 31 bytes
+ * of gap between the write cursor and unread compressed input for all sizes.
+ */
+#define LZ4_DECOMPRESS_INPLACE_MARGIN(srcsize)  (DIV_ROUND_UP(srcsize, 255) + 33)
+#else
 #define LZ4_DECOMPRESS_INPLACE_MARGIN(srcsize)  (((srcsize) >> 8) + 32)
+#endif
 #endif
 
 struct z_erofs_decompressor {

@@ -920,38 +920,6 @@ void wq_worker_sleeping(struct task_struct *task)
 }
 
 /**
- * wq_worker_tick - a scheduler tick occurred while a kworker is running
- * @task: task currently running
- *
- * Called from scheduler_tick() in IRQ context. Marks concurrency-managed
- * per-CPU work items that hog the CPU longer than wq_cpu_intensive_thresh_us
- * as WORKER_CPU_INTENSIVE so they stop stalling other work items.
- */
-void wq_worker_tick(struct task_struct *task)
-{
-	struct worker *worker = kthread_data(task);
-	struct pool_workqueue *pwq = worker->current_pwq;
-	struct worker_pool *pool = worker->pool;
-	unsigned long thresh_us = READ_ONCE(wq_cpu_intensive_thresh_us);
-
-	if (!pwq || !thresh_us)
-		return;
-
-	if ((worker->flags & WORKER_NOT_RUNNING) ||
-	    worker->task->se.sum_exec_runtime - worker->current_at <
-	    (u64)thresh_us * NSEC_PER_USEC)
-		return;
-
-	spin_lock(&pool->lock);
-	if (!(worker->flags & WORKER_NOT_RUNNING)) {
-		worker_set_flags(worker, WORKER_CPU_INTENSIVE);
-		if (need_more_worker(pool))
-			wake_up_worker(pool);
-	}
-	spin_unlock(&pool->lock);
-}
-
-/**
  * wq_worker_last_func - retrieve worker's last work function
  *
  * Determine the last function a worker executed. This is called from
@@ -1004,6 +972,34 @@ static inline void worker_set_flags(struct worker *worker, unsigned int flags)
 	}
 
 	worker->flags |= flags;
+}
+
+/**
+ * wq_worker_tick - detect CPU-hogging concurrency-managed kworkers
+ * @task: current task (must be a kworker)
+ */
+void wq_worker_tick(struct task_struct *task)
+{
+	struct worker *worker = kthread_data(task);
+	struct pool_workqueue *pwq = worker->current_pwq;
+	struct worker_pool *pool = worker->pool;
+	unsigned long thresh_us = READ_ONCE(wq_cpu_intensive_thresh_us);
+
+	if (!pwq || !thresh_us || (worker->flags & WORKER_CPU_INTENSIVE))
+		return;
+
+	if ((worker->flags & WORKER_NOT_RUNNING) ||
+	    worker->task->se.sum_exec_runtime - worker->current_at <
+	    (u64)thresh_us * NSEC_PER_USEC)
+		return;
+
+	spin_lock(&pool->lock);
+	if (!(worker->flags & (WORKER_NOT_RUNNING | WORKER_CPU_INTENSIVE))) {
+		worker_set_flags(worker, WORKER_CPU_INTENSIVE);
+		if (need_more_worker(pool))
+			wake_up_worker(pool);
+	}
+	spin_unlock(&pool->lock);
 }
 
 /**

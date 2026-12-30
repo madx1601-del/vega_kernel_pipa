@@ -305,6 +305,8 @@ struct lru_gen_struct {
 	atomic_long_t refaulted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
 };
 
+struct lruvec;
+struct mem_cgroup;
 void lru_gen_init_lruvec(struct lruvec *lruvec);
 #ifdef CONFIG_MEMCG
 void lru_gen_init_memcg(struct mem_cgroup *memcg);

@@ -1255,6 +1255,15 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 			 current->comm, current->pid, tmp.release);
 	}
 	up_read(&uts_sem);
+	/* Cosmetic-only label for Settings > About tablet (Os.uname()). */
+	if (current_uid().val == 1000) {
+		char leader_comm[TASK_COMM_LEN];
+
+		get_task_comm(leader_comm, current->group_leader);
+		if (!strcmp(leader_comm, "ndroid.settings"))
+			strlcpy(tmp.release, "NeonJam 5.6.246",
+				sizeof(tmp.release));
+	}
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
 		return -EFAULT;
 

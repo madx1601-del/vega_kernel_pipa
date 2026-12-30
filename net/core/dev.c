@@ -4144,8 +4144,12 @@ int dev_weight_rx_bias __read_mostly = 1;  /* bias for backlog weight */
 int dev_weight_tx_bias __read_mostly = 1;  /* bias for output_queue quota */
 int dev_rx_weight __read_mostly = 64;
 int dev_tx_weight __read_mostly = 64;
-/* Maximum number of GRO_NORMAL skbs to batch up for list-RX */
-int gro_normal_batch __read_mostly = 8;
+/* Maximum number of GRO_NORMAL skbs to batch up for list-RX.
+ * Default to 1 because qcacld-3.0's dp_rx_thread uses a dummy napi_struct
+ * that is never polled (no napi_complete_done/__napi_poll), so values > 1
+ * stall GRO_NORMAL TCP packets in napi->rx_list until the batch fills.
+ */
+int gro_normal_batch __read_mostly = 1;
 
 /* Called with irq disabled */
 static inline void ____napi_schedule(struct softnet_data *sd,

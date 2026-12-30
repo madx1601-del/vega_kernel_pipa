@@ -85,3 +85,4 @@ obj-$(CONFIG_GPIO_TESTING_MODE)	+= gpio-testing-mode.o
 obj-$(CONFIG_PERF_HELPER)	+= perf_helper.o
 obj-$(CONFIG_KPERFMON)		+= kperfmon.o
 obj-$(CONFIG_PROC_FSLOG)	+= proc_fslog.o
+obj-$(CONFIG_NTSYNC)		+= ntsync.o

@@ -440,3 +440,4 @@ COND_SYSCALL(rseq);
 COND_SYSCALL(faccessat2);
 COND_SYSCALL(openat2);
 COND_SYSCALL(clone3);
+COND_SYSCALL(futex_waitv);

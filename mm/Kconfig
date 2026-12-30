@@ -849,3 +849,27 @@ config SAMSUNG_LMKD_DEBUG
 	default n
 	help
 	  Exposes /proc/lmkd_debug/lmkd_count and lmkd_cricount.
+
+# multi-gen LRU {
+config LRU_GEN
+	bool "Multi-Gen LRU"
+	depends on MMU
+	depends on 64BIT || !SPARSEMEM || SPARSEMEM_VMEMMAP
+	help
+	  A high performance generational LRU implementation to overcommit memory.
+
+config LRU_GEN_ENABLED
+	bool "Enable by default"
+	depends on LRU_GEN
+	default y
+	help
+	  Enable MGLRU by default at boot. Can still be toggled at runtime via
+	  /sys/kernel/mm/lru_gen/enabled.
+
+config LRU_GEN_STATS
+	bool "Full stats for debugging"
+	depends on LRU_GEN
+	default n
+	help
+	  Keep historical stats from evicted generations for debugging.
+# }

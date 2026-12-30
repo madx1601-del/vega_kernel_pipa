@@ -56,6 +56,17 @@ void unmap_page_range(struct mmu_gather *tlb,
 
 int __isolate_lru_page_prepare(struct page *page, isolate_mode_t mode);
 
+#ifdef CONFIG_LRU_GEN
+void lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
+			 unsigned long addr, pte_t *pte);
+#else
+static inline void lru_gen_look_around(struct page *page,
+				       struct vm_area_struct *vma,
+				       unsigned long addr, pte_t *pte)
+{
+}
+#endif
+
 extern unsigned int __do_page_cache_readahead(struct address_space *mapping,
 		struct file *filp, pgoff_t offset, unsigned long nr_to_read,
 		unsigned long lookahead_size);

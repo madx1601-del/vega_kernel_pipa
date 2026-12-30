@@ -2912,6 +2912,12 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				__SetPageLocked(page);
 				__SetPageSwapBacked(page);
 				set_page_private(page, entry.val);
+				{
+					void *shadow = get_shadow_from_swap_cache(entry);
+
+					if (shadow)
+						workingset_refault(page, shadow);
+				}
 				lru_cache_add_anon(page);
 				swap_readpage(page, true);
 			}
@@ -4145,6 +4151,26 @@ static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
  * The mmap_sem may have been released depending on flags and our
  * return value.  See filemap_fault() and __lock_page_or_retry().
  */
+#ifdef CONFIG_LRU_GEN
+static inline void lru_gen_enter_fault(struct vm_area_struct *vma)
+{
+	current->in_lru_fault = !(vma->vm_flags & (VM_SEQ_READ | VM_RAND_READ));
+}
+
+static inline void lru_gen_exit_fault(void)
+{
+	current->in_lru_fault = false;
+}
+#else
+static inline void lru_gen_enter_fault(struct vm_area_struct *vma)
+{
+}
+
+static inline void lru_gen_exit_fault(void)
+{
+}
+#endif
+
 vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 		unsigned int flags)
 {
@@ -4170,10 +4196,14 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 	if (flags & FAULT_FLAG_USER)
 		mem_cgroup_enter_user_fault();
 
+	lru_gen_enter_fault(vma);
+
 	if (unlikely(is_vm_hugetlb_page(vma)))
 		ret = hugetlb_fault(vma->vm_mm, vma, address, flags);
 	else
 		ret = __handle_mm_fault(vma, address, flags);
+
+	lru_gen_exit_fault();
 
 	if (flags & FAULT_FLAG_USER) {
 		mem_cgroup_exit_user_fault();

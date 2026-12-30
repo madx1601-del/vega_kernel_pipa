@@ -2605,12 +2605,18 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 			continue;
 
 		rcu_nocb_lock_irqsave(rdp, flags);
-		_count = READ_ONCE(rdp->lazy_len);
-		if (!_count) {
+		if (!rcu_segcblist_is_offloaded(&rdp->cblist) ||
+		    !rcu_nocb_bypass_trylock(rdp)) {
 			rcu_nocb_unlock_irqrestore(rdp, flags);
 			continue;
 		}
-		WARN_ON_ONCE(!rcu_nocb_flush_bypass(rdp, NULL, jiffies, false));
+		_count = READ_ONCE(rdp->lazy_len);
+		if (!_count) {
+			rcu_nocb_bypass_unlock(rdp);
+			rcu_nocb_unlock_irqrestore(rdp, flags);
+			continue;
+		}
+		WARN_ON_ONCE(!rcu_nocb_do_flush_bypass(rdp, NULL, jiffies, false));
 		if (rcu_segcblist_pend_cbs(&rdp->cblist))
 			__call_rcu_nocb_wake(rdp, true, flags); /* unlocks */
 		else

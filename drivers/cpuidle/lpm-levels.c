@@ -49,7 +49,15 @@
 static struct system_pm_ops *sys_pm_ops;
 struct lpm_cluster *lpm_root_node;
 
+struct lpm_pred_data {
+	unsigned int consec_short;
+	unsigned int consec_long;
+	bool tick_veto;
+	bool hrtimer_armed;
+};
+
 static DEFINE_PER_CPU(struct lpm_cpu*, cpu_lpm);
+static DEFINE_PER_CPU(struct lpm_pred_data, lpm_pred);
 static bool suspend_in_progress;
 static DEFINE_PER_CPU(struct hrtimer, lpm_hrtimer);
 
@@ -65,6 +73,9 @@ module_param_named(print_parsed_dt, print_parsed_dt, bool, 0664);
 
 static bool sleep_disabled;
 module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
+
+static bool prediction = true;
+module_param_named(prediction, prediction, bool, 0664);
 
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
@@ -117,6 +128,7 @@ static void msm_pm_set_timer(uint32_t modified_time_us)
 
 	t->function = lpm_hrtimer_cb;
 	hrtimer_start(t, modified_ktime, HRTIMER_MODE_REL_PINNED);
+	this_cpu_ptr(&lpm_pred)->hrtimer_armed = true;
 }
 
 static inline bool lpm_disallowed(s64 sleep_us, int cpu, struct lpm_cpu *pm_cpu)
@@ -144,8 +156,9 @@ static void calculate_next_wakeup(uint32_t *next_wakeup_us,
 }
 
 static int cpu_power_select(struct cpuidle_device *dev,
-		struct lpm_cpu *cpu, s64 sleep_us)
+		struct lpm_cpu *cpu, s64 sleep_us, bool *stop_tick)
 {
+	struct lpm_pred_data *pred = this_cpu_ptr(&lpm_pred);
 	int best_level = 0;
 	uint32_t latency_us = pm_qos_request_for_cpu(PM_QOS_CPU_DMA_LATENCY,
 							dev->cpu);
@@ -157,6 +170,9 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	uint32_t next_wakeup_us;
 	uint32_t max_residency;
 	struct power_params *pwr_params;
+	bool vetoed = false;
+
+	pred->tick_veto = false;
 
 	if (lpm_disallowed(sleep_us, dev->cpu, cpu))
 		goto done_select;
@@ -180,6 +196,16 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		if (latency_us < lvl_latency_us)
 			break;
 
+		/*
+		 * Avoid deep power collapse (rail-pc) while non-timer wakeups
+		 * (IPI/futex/pipe/TCP/UFS) are arriving faster than min_residency.
+		 */
+		if (i > 0 && READ_ONCE(prediction) &&
+		    !cpu_isolated(dev->cpu) && pred->consec_short > 0) {
+			vetoed = true;
+			break;
+		}
+
 		calculate_next_wakeup(&next_wakeup_us, next_event_us,
 				      lvl_latency_us, sleep_u32);
 
@@ -197,6 +223,17 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		if (next_wakeup_us <= max_residency)
 			break;
 	}
+
+#ifdef CONFIG_NO_HZ_COMMON
+	/*
+	 * Retain the scheduler tick when vetoing deep idle so a genuinely idle
+	 * CPU wakes in <= 2-3 ticks and re-enters rail-pc instead of staying in WFI.
+	 */
+	if (vetoed && !tick_nohz_tick_stopped()) {
+		*stop_tick = false;
+		pred->tick_veto = true;
+	}
+#endif
 
 	if (modified_time_us)
 		msm_pm_set_timer(modified_time_us);
@@ -573,13 +610,49 @@ static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 	if (!cpu)
 		return 0;
 
-	return cpu_power_select(dev, cpu, duration_ns / NSEC_PER_USEC);
+	return cpu_power_select(dev, cpu, duration_ns / NSEC_PER_USEC,
+				stop_tick);
+}
+
+static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
+{
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	struct lpm_pred_data *pred = per_cpu_ptr(&lpm_pred, dev->cpu);
+	unsigned int measured_us = dev->last_residency > 0 ?
+				   (unsigned int)dev->last_residency : 0;
+	unsigned int deep_min_res;
+	unsigned int tick_thresh_us;
+	bool long_sleep;
+
+	if (!cpu || cpu->nlevels < 2 || !READ_ONCE(prediction) ||
+	    READ_ONCE(sleep_disabled))
+		return;
+
+	deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency;
+	tick_thresh_us = (TICK_NSEC / NSEC_PER_USEC) * 7 / 8;
+
+	long_sleep = (measured_us >= deep_min_res) ||
+		     (pred->tick_veto && measured_us >= tick_thresh_us);
+	pred->tick_veto = false;
+
+	if (long_sleep) {
+		if (measured_us >= deep_min_res * 2 ||
+		    ++pred->consec_long >= 2) {
+			pred->consec_short = 0;
+			pred->consec_long = 0;
+		}
+	} else {
+		pred->consec_long = 0;
+		if (pred->consec_short < UINT_MAX)
+			pred->consec_short++;
+	}
 }
 
 static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 		struct cpuidle_driver *drv, int idx)
 {
 	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	struct lpm_pred_data *pred = this_cpu_ptr(&lpm_pred);
 	const struct cpumask *cpumask = get_cpu_mask(dev->cpu);
 	ktime_t start = ktime_get();
 	uint64_t start_time = ktime_to_ns(start), end_time;
@@ -604,6 +677,10 @@ static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 	success = (ret == 0);
 
 exit:
+	if (unlikely(pred->hrtimer_armed)) {
+		hrtimer_try_to_cancel(this_cpu_ptr(&lpm_hrtimer));
+		pred->hrtimer_armed = false;
+	}
 	end_time = ktime_to_ns(ktime_get());
 	lpm_stats_cpu_exit(idx, end_time, success);
 
@@ -685,6 +762,7 @@ static struct cpuidle_governor lpm_governor = {
 	.name =		"qcom",
 	.rating =	30,
 	.select =	lpm_cpuidle_select,
+	.reflect =	lpm_cpuidle_reflect,
 };
 
 static int cluster_cpuidle_register(struct lpm_cluster *cl)
@@ -721,7 +799,7 @@ static int cluster_cpuidle_register(struct lpm_cluster *cl)
 
 			st->flags = 0;
 			st->exit_latency = cpu_level->pwr.exit_latency;
-			st->target_residency = 0;
+			st->target_residency = cpu_level->pwr.min_residency;
 			st->enter = lpm_cpuidle_enter;
 			if (i == lpm_cpu->nlevels - 1)
 				st->enter_s2idle = lpm_cpuidle_s2idle;

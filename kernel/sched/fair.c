@@ -68,6 +68,24 @@ walt_dec_cfs_rq_stats(struct cfs_rq *cfs_rq, struct task_struct *p) {}
 unsigned int sysctl_sched_sync_hint_enable = 1;
 
 /*
+ * Runtime A/B bitmask for EEVDF scheduling features (default 0 = unchanged):
+ *   0x01: ENFORCE_ELIGIBILITY
+ *   0x02: PLACE_LAG
+ *   0x04: PLACE_DEADLINE_INITIAL
+ *   0x08: PLACE_REL_DEADLINE
+ *   0x10: RUN_TO_PARITY
+ * DELAY_DEQUEUE remains hardcoded off per WALT wakeup tracking invariant.
+ */
+unsigned int sysctl_sched_eevdf_flags;
+#define EEVDF_FLAG_ENFORCE_ELIGIBILITY		(1U << 0)
+#define EEVDF_FLAG_PLACE_LAG			(1U << 1)
+#define EEVDF_FLAG_PLACE_DEADLINE_INITIAL	(1U << 2)
+#define EEVDF_FLAG_PLACE_REL_DEADLINE		(1U << 3)
+#define EEVDF_FLAG_RUN_TO_PARITY		(1U << 4)
+#define eevdf_flag_on(flag) \
+	(unlikely(READ_ONCE(sysctl_sched_eevdf_flags) & (flag)))
+
+/*
  * Enable/disable using cstate knowledge in idle sibling selection
  */
 unsigned int sysctl_sched_cstate_aware = 1;
@@ -876,7 +894,7 @@ bool update_entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se)
 		/* previous vlag < 0 otherwise se would not be delayed */
 		vlag = max(vlag, se->vlag);
 		if (sched_feat(DELAY_ZERO))
-			vlag = min(vlag, 0);
+			vlag = min_t(s64, vlag, 0);
 	}
 	ret = (vlag == se->vlag);
 	se->vlag = vlag;
@@ -919,7 +937,8 @@ static int vruntime_eligible(struct cfs_rq *cfs_rq, u64 vruntime)
 
 int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
-	if (!sched_feat(ENFORCE_ELIGIBILITY))
+	if (!sched_feat(ENFORCE_ELIGIBILITY) &&
+	    !eevdf_flag_on(EEVDF_FLAG_ENFORCE_ELIGIBILITY))
 		return 1;
 
 	return vruntime_eligible(cfs_rq, se->vruntime);
@@ -1070,7 +1089,8 @@ static inline void set_protect_slice(struct cfs_rq *cfs_rq, struct sched_entity 
 	u64 slice = normalized_sysctl_sched_base_slice;
 	u64 vprot = se->deadline;
 
-	if (sched_feat(RUN_TO_PARITY))
+	if (sched_feat(RUN_TO_PARITY) ||
+	    eevdf_flag_on(EEVDF_FLAG_RUN_TO_PARITY))
 		slice = cfs_rq_min_slice(cfs_rq);
 
 	slice = min(slice, se->slice);
@@ -5037,7 +5057,8 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	 *
 	 * EEVDF: placement strategy #1 / #2
 	 */
-	if (sched_feat(PLACE_LAG) && cfs_rq->nr_queued && se->vlag) {
+	if ((sched_feat(PLACE_LAG) || eevdf_flag_on(EEVDF_FLAG_PLACE_LAG)) &&
+	    cfs_rq->nr_queued && se->vlag) {
 		struct sched_entity *curr = cfs_rq->curr;
 		long load, weight;
 
@@ -5134,7 +5155,8 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	if (update_zero)
 		update_zero_vruntime(cfs_rq, -lag);
 
-	if (sched_feat(PLACE_REL_DEADLINE) && se->rel_deadline) {
+	if ((sched_feat(PLACE_REL_DEADLINE) ||
+	     eevdf_flag_on(EEVDF_FLAG_PLACE_REL_DEADLINE)) && se->rel_deadline) {
 		se->deadline += se->vruntime;
 		se->rel_deadline = 0;
 		return;
@@ -5145,7 +5167,9 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	 * on average, halfway through their slice, as such start tasks
 	 * off with half a slice to ease into the competition.
 	 */
-	if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
+	if ((sched_feat(PLACE_DEADLINE_INITIAL) ||
+	     eevdf_flag_on(EEVDF_FLAG_PLACE_DEADLINE_INITIAL)) &&
+	    (flags & ENQUEUE_INITIAL))
 		vslice /= 2;
 
 	/*
@@ -5351,7 +5375,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	update_stats_dequeue(cfs_rq, se, flags);
 
 	update_entity_lag(cfs_rq, se);
-	if (sched_feat(PLACE_REL_DEADLINE) && !sleep) {
+	if ((sched_feat(PLACE_REL_DEADLINE) ||
+	     eevdf_flag_on(EEVDF_FLAG_PLACE_REL_DEADLINE)) && !sleep) {
 		se->deadline -= se->vruntime;
 		se->rel_deadline = 1;
 	}
@@ -9051,7 +9076,8 @@ pick:
 	if (__pick_eevdf(cfs_rq, preempt_action != PREEMPT_WAKEUP_SHORT) == pse)
 		goto preempt;
 
-	if (sched_feat(RUN_TO_PARITY))
+	if (sched_feat(RUN_TO_PARITY) ||
+	    eevdf_flag_on(EEVDF_FLAG_RUN_TO_PARITY))
 		update_protect_slice(cfs_rq, se);
 
 	return;
@@ -9589,7 +9615,8 @@ static inline int task_is_ineligible_on_dst_cpu(struct task_struct *p, int dest_
 #else
 	dst_cfs_rq = &cpu_rq(dest_cpu)->cfs;
 #endif
-	if (sched_feat(PLACE_LAG) && dst_cfs_rq->nr_queued &&
+	if ((sched_feat(PLACE_LAG) || eevdf_flag_on(EEVDF_FLAG_PLACE_LAG)) &&
+	    dst_cfs_rq->nr_queued &&
 	    !entity_eligible(task_cfs_rq(p), &p->se))
 		return 1;
 

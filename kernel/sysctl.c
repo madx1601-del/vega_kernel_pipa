@@ -128,6 +128,7 @@ static int __maybe_unused neg_one = -1;
 static int __maybe_unused neg_three = -3;
 
 static int zero;
+static int eevdf_flags_max = 31;
 static int __maybe_unused one = 1;
 static int __maybe_unused two = 2;
 static int __maybe_unused three = 3;
@@ -745,6 +746,15 @@ static struct ctl_table kern_table[] = {
 		.maxlen		= sizeof(unsigned int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "sched_eevdf_flags",
+		.data		= &sysctl_sched_eevdf_flags,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &eevdf_flags_max,
 	},
 #ifdef CONFIG_SMP
 	{

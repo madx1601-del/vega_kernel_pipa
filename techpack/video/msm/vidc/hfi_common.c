@@ -3467,6 +3467,7 @@ static int __init_regs_and_interrupts(struct venus_hfi_device *device,
 	if (!hal->register_base) {
 		d_vpr_e("could not map reg addr %pa of size %d\n",
 			&res->register_base, res->register_size);
+		rc = -ENOMEM;
 		goto error_irq_fail;
 	}
 
@@ -3475,6 +3476,7 @@ static int __init_regs_and_interrupts(struct venus_hfi_device *device,
 			"msm_vidc", device);
 	if (unlikely(rc)) {
 		d_vpr_e("%s: request_irq failed\n", __func__);
+		device->hal_data = NULL;
 		goto error_irq_fail;
 	}
 
@@ -4818,10 +4820,19 @@ static struct venus_hfi_device *__add_device(u32 device_id,
 	return hdevice;
 
 err_cleanup:
-	if (hdevice->vidc_workq)
+	if (hdevice->vidc_workq) {
 		destroy_workqueue(hdevice->vidc_workq);
+		hdevice->vidc_workq = NULL;
+	}
+	if (hdevice->hal_data) {
+		free_irq(hdevice->hal_data->irq, hdevice);
+		kfree(hdevice->hal_data);
+		hdevice->hal_data = NULL;
+	}
 	kfree(hdevice->response_pkt);
+	hdevice->response_pkt = NULL;
 	kfree(hdevice->raw_packet);
+	hdevice->raw_packet = NULL;
 	return NULL;
 }
 

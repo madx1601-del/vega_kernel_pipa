@@ -4719,6 +4719,7 @@ static inline int util_fits_cpu(unsigned long util,
 				int cpu)
 {
 	unsigned long capacity_orig, capacity_orig_thermal;
+	u64 thermal_pressure;
 	unsigned long capacity = capacity_of(cpu);
 	bool fits, uclamp_max_fits;
 
@@ -4755,7 +4756,9 @@ static inline int util_fits_cpu(unsigned long util,
 	 * the time.
 	 */
 	capacity_orig = capacity_orig_of(cpu);
-	capacity_orig_thermal = capacity_orig; // FIXME: thermal_pressure
+	thermal_pressure = thermal_load_avg(cpu_rq(cpu));
+	capacity_orig_thermal = capacity_orig > thermal_pressure ?
+		capacity_orig - thermal_pressure : 0;
 
 	/*
 	 * We want to force a task to fit a cpu as implied by uclamp_max.

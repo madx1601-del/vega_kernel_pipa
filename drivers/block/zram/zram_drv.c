@@ -444,7 +444,7 @@ static void mark_idle(struct zram *zram, ktime_t cutoff)
 			continue;
 		}
 
-#ifdef CONFIG_ZRAM_MEMORY_TRACKING
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
 		is_idle = !cutoff ||
 			ktime_after(cutoff, zram->table[index].ac_time);
 #endif
@@ -470,7 +470,7 @@ static ssize_t idle_store(struct device *dev,
 		 */
 		u64 age_sec;
 
-		if (IS_ENABLED(CONFIG_ZRAM_MEMORY_TRACKING) && !kstrtoull(buf, 0, &age_sec))
+		if (IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME) && !kstrtoull(buf, 0, &age_sec))
 			cutoff_time = ktime_sub(ktime_get_boottime(),
 					ns_to_ktime(age_sec * NSEC_PER_SEC));
 		else
@@ -1030,6 +1030,21 @@ static int read_from_bdev(struct zram *zram, struct page *page,
 static void free_block_bdev(struct zram *zram, unsigned long blk_idx) {};
 #endif
 
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+static void zram_accessed(struct zram *zram, u32 index)
+{
+	zram_clear_flag(zram, index, ZRAM_IDLE);
+	zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+	zram->table[index].ac_time = ktime_get_boottime();
+}
+#else
+static void zram_accessed(struct zram *zram, u32 index)
+{
+	zram_clear_flag(zram, index, ZRAM_IDLE);
+	zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+}
+#endif
+
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 
 static struct dentry *zram_debugfs_root;
@@ -1042,13 +1057,6 @@ static void zram_debugfs_create(void)
 static void zram_debugfs_destroy(void)
 {
 	debugfs_remove_recursive(zram_debugfs_root);
-}
-
-static void zram_accessed(struct zram *zram, u32 index)
-{
-	zram_clear_flag(zram, index, ZRAM_IDLE);
-	zram_clear_flag(zram, index, ZRAM_PP_SLOT);
-	zram->table[index].ac_time = ktime_get_boottime();
 }
 
 static ssize_t read_block_state(struct file *file, char __user *buf,
@@ -1134,10 +1142,6 @@ static void zram_debugfs_unregister(struct zram *zram)
 #else
 static void zram_debugfs_create(void) {};
 static void zram_debugfs_destroy(void) {};
-static void zram_accessed(struct zram *zram, u32 index)
-{
-	zram_clear_flag(zram, index, ZRAM_IDLE);
-};
 static void zram_debugfs_register(struct zram *zram) {};
 static void zram_debugfs_unregister(struct zram *zram) {};
 #endif
@@ -1363,16 +1367,22 @@ static ssize_t recomp_algorithm_store(struct device *dev,
 {
 	struct zram *zram = dev_to_zram(dev);
 	int prio = ZRAM_SECONDARY_COMP;
-	char *args, *param, *val;
+	char *args, *param, *val, *buf_copy;
 	char *alg = NULL;
 	int ret;
 
-	args = skip_spaces(buf);
+	buf_copy = kstrndup(buf, len, GFP_KERNEL);
+	if (!buf_copy)
+		return -ENOMEM;
+
+	args = skip_spaces(buf_copy);
 	while (*args) {
 		args = next_arg(args, &param, &val);
 
-		if (!val || !*val)
-			return -EINVAL;
+		if (!val || !*val) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 
 		if (!strcmp(param, "algo")) {
 			alg = val;
@@ -1382,18 +1392,24 @@ static ssize_t recomp_algorithm_store(struct device *dev,
 		if (!strcmp(param, "priority")) {
 			ret = kstrtoint(val, 10, &prio);
 			if (ret)
-				return ret;
+				goto out_free;
 			continue;
 		}
 	}
 
-	if (!alg)
-		return -EINVAL;
+	if (!alg) {
+		ret = -EINVAL;
+		goto out_free;
+	}
 
-	if (prio < ZRAM_SECONDARY_COMP || prio >= ZRAM_MAX_COMPS)
-		return -EINVAL;
+	if (prio < ZRAM_SECONDARY_COMP || prio >= ZRAM_MAX_COMPS) {
+		ret = -EINVAL;
+		goto out_free;
+	}
 
 	ret = __comp_algorithm_store(zram, prio, alg);
+out_free:
+	kfree(buf_copy);
 	return ret ? ret : len;
 }
 #endif
@@ -1558,7 +1574,7 @@ static void zram_free_page(struct zram *zram, size_t index)
 {
 	unsigned long handle;
 
-#ifdef CONFIG_ZRAM_MEMORY_TRACKING
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
 	zram->table[index].ac_time = 0;
 #endif
 
@@ -2066,7 +2082,7 @@ static ssize_t recompress_store(struct device *dev,
 				const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
-	char *args, *param, *val, *algo = NULL;
+	char *args, *param, *val, *buf_copy, *algo = NULL;
 	u64 num_recomp_pages = ULLONG_MAX;
 	struct zram_pp_ctl *ctl = NULL;
 	struct zram_pp_slot *pps;
@@ -2075,15 +2091,21 @@ static ssize_t recompress_store(struct device *dev,
 	struct page *page = NULL;
 	ssize_t ret;
 
+	buf_copy = kstrndup(buf, len, GFP_KERNEL);
+	if (!buf_copy)
+		return -ENOMEM;
+
 	prio = ZRAM_SECONDARY_COMP;
 	prio_max = zram->num_active_comps;
 
-	args = skip_spaces(buf);
+	args = skip_spaces(buf_copy);
 	while (*args) {
 		args = next_arg(args, &param, &val);
 
-		if (!val || !*val)
-			return -EINVAL;
+		if (!val || !*val) {
+			ret = -EINVAL;
+			goto out_free_buf;
+		}
 
 		if (!strcmp(param, "type")) {
 			if (!strcmp(val, "idle"))
@@ -2102,7 +2124,7 @@ static ssize_t recompress_store(struct device *dev,
 			 */
 			ret = kstrtoull(val, 10, &num_recomp_pages);
 			if (ret)
-				return ret;
+				goto out_free_buf;
 			continue;
 		}
 
@@ -2113,7 +2135,7 @@ static ssize_t recompress_store(struct device *dev,
 			 */
 			ret = kstrtouint(val, 10, &threshold);
 			if (ret)
-				return ret;
+				goto out_free_buf;
 			continue;
 		}
 
@@ -2125,7 +2147,7 @@ static ssize_t recompress_store(struct device *dev,
 		if (!strcmp(param, "priority")) {
 			ret = kstrtouint(val, 10, &prio);
 			if (ret)
-				return ret;
+				goto out_free_buf;
 
 			if (prio == ZRAM_PRIMARY_COMP)
 				prio = ZRAM_SECONDARY_COMP;
@@ -2135,8 +2157,10 @@ static ssize_t recompress_store(struct device *dev,
 		}
 	}
 
-	if (threshold >= huge_class_size)
-		return -EINVAL;
+	if (threshold >= huge_class_size) {
+		ret = -EINVAL;
+		goto out_free_buf;
+	}
 
 	down_read(&zram->init_lock);
 	if (!init_done(zram)) {
@@ -2147,7 +2171,8 @@ static ssize_t recompress_store(struct device *dev,
 	/* Do not permit concurrent post-processing actions. */
 	if (atomic_xchg(&zram->pp_in_progress, 1)) {
 		up_read(&zram->init_lock);
-		return -EAGAIN;
+		ret = -EAGAIN;
+		goto out_free_buf;
 	}
 
 	if (algo) {
@@ -2222,6 +2247,8 @@ release_init_lock:
 	release_pp_ctl(zram, ctl);
 	atomic_set(&zram->pp_in_progress, 0);
 	up_read(&zram->init_lock);
+out_free_buf:
+	kfree(buf_copy);
 	return ret;
 }
 #endif

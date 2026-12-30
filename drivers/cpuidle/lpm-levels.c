@@ -77,6 +77,9 @@ module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
 static bool prediction = true;
 module_param_named(prediction, prediction, bool, 0664);
 
+static unsigned int pred_short_thresh = 2;
+module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
+
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
  *
@@ -201,7 +204,8 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		 * (IPI/futex/pipe/TCP/UFS) are arriving faster than min_residency.
 		 */
 		if (i > 0 && READ_ONCE(prediction) &&
-		    !cpu_isolated(dev->cpu) && pred->consec_short > 0) {
+		    !cpu_isolated(dev->cpu) &&
+		    pred->consec_short >= max_t(unsigned int, READ_ONCE(pred_short_thresh), 1U)) {
 			vetoed = true;
 			break;
 		}

@@ -291,6 +291,9 @@ struct per_cpu_pages {
 	int count;		/* number of pages in the list */
 	int high;		/* high watermark, emptying needed */
 	int batch;		/* chunk size for buddy add/remove */
+	int high_min;		/* baseline high watermark */
+	int high_max;		/* dynamic upper bound under bursty frees */
+	short free_factor;	/* consecutive bursty-free scaling factor */
 
 	/* Lists of pages, one per migrate type stored on the pcp-lists */
 	struct list_head lists[MIGRATE_PCPTYPES];

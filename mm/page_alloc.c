@@ -2824,8 +2824,17 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 	struct list_head *list = &pcp->lists[migratetype];
 
 	if (list_empty(list)) {
+		unsigned long batch = READ_ONCE(pcp->batch);
+		unsigned long high_min = READ_ONCE(pcp->high_min);
+
+		if (pcp->free_factor) {
+			pcp->free_factor = 0;
+			if (high_min && pcp->high > high_min)
+				pcp->high = max_t(int, high_min,
+						  pcp->high - (int)batch);
+		}
 		pcp->count += rmqueue_bulk(zone, order,
-				pcp->batch, list,
+				batch, list,
 				migratetype, alloc_flags);
 
 		if (list_empty(list))
@@ -2874,6 +2883,9 @@ static void drain_pages_zone(unsigned int cpu, struct zone *zone)
 	pset = per_cpu_ptr(zone->pageset, cpu);
 
 	pcp = &pset->pcp;
+	pcp->free_factor = 0;
+	if (pcp->high_min && pcp->high > pcp->high_min)
+		pcp->high = pcp->high_min;
 	if (pcp->count)
 		free_pcppages_bulk(zone, pcp->count, pcp);
 	local_irq_restore(flags);
@@ -3099,7 +3111,23 @@ static void free_unref_page_commit(struct page *page, unsigned long pfn)
 	pcp->count++;
 	if (pcp->count >= pcp->high) {
 		unsigned long batch = READ_ONCE(pcp->batch);
-		free_pcppages_bulk(zone, batch, pcp);
+		int high_max = READ_ONCE(pcp->high_max);
+		int free_count = (int)batch;
+
+		if (high_max > pcp->high_min &&
+		    zone_page_state(zone, NR_FREE_PAGES) > high_wmark_pages(zone)) {
+			if (pcp->free_factor < 4)
+				pcp->free_factor++;
+			if (pcp->high < high_max)
+				pcp->high = min(high_max,
+						pcp->high + (int)batch);
+			free_count = min(pcp->count,
+					 (int)(batch << min_t(short, pcp->free_factor, 2)));
+		} else {
+			pcp->free_factor = 0;
+			pcp->high = READ_ONCE(pcp->high_min) ?: pcp->high;
+		}
+		free_pcppages_bulk(zone, free_count, pcp);
 	}
 }
 
@@ -6150,6 +6178,11 @@ static void pageset_update(struct per_cpu_pages *pcp, unsigned long high,
 
        /* Update high, then batch, in order */
 	pcp->high = high;
+	pcp->high_min = high;
+	pcp->high_max = max_t(int, high,
+			      min_t(int, high * 4,
+				    max_t(int, batch * 24, 1536)));
+	pcp->free_factor = 0;
 	smp_wmb();
 
 	pcp->batch = batch;

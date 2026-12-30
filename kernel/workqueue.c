@@ -865,10 +865,13 @@ void wq_worker_running(struct task_struct *task)
 		atomic_inc(&worker->pool->nr_running);
 	/*
 	 * CPU intensive auto-detection cares about how long a work item hogged
-	 * CPU without sleeping. Reset the starting timestamp on wakeup.
+	 * CPU without sleeping. Reset the starting timestamp on wakeup before
+	 * clearing sleeping so a local tick IRQ cannot observe sleeping == 0
+	 * with a stale timestamp or before nr_running is incremented.
 	 */
-	worker->current_at = worker->task->se.sum_exec_runtime;
-	worker->sleeping = 0;
+	WRITE_ONCE(worker->current_at, worker->task->se.sum_exec_runtime);
+	barrier();
+	WRITE_ONCE(worker->sleeping, 0);
 }
 
 /**
@@ -896,8 +899,19 @@ void wq_worker_sleeping(struct task_struct *task)
 	if (WARN_ON_ONCE(worker->sleeping))
 		return;
 
-	worker->sleeping = 1;
+	WRITE_ONCE(worker->sleeping, 1);
 	spin_lock_irq(&pool->lock);
+
+	/*
+	 * wq_worker_tick() (timer IRQ) or unbind_workers() may have set a
+	 * WORKER_NOT_RUNNING flag between the lockless check above and
+	 * acquiring pool->lock, already removing this worker from nr_running.
+	 */
+	if (unlikely(worker->flags & WORKER_NOT_RUNNING)) {
+		WRITE_ONCE(worker->sleeping, 0);
+		spin_unlock_irq(&pool->lock);
+		return;
+	}
 
 	/*
 	 * The counterpart of the following dec_and_test, implied mb,
@@ -981,20 +995,27 @@ static inline void worker_set_flags(struct worker *worker, unsigned int flags)
 void wq_worker_tick(struct task_struct *task)
 {
 	struct worker *worker = kthread_data(task);
-	struct pool_workqueue *pwq = worker->current_pwq;
-	struct worker_pool *pool = worker->pool;
+	struct pool_workqueue *pwq = READ_ONCE(worker->current_pwq);
+	struct worker_pool *pool = READ_ONCE(worker->pool);
 	unsigned long thresh_us = READ_ONCE(wq_cpu_intensive_thresh_us);
 
-	if (!pwq || !thresh_us || (worker->flags & WORKER_CPU_INTENSIVE))
+	if (!pwq || !pool || !thresh_us)
 		return;
 
-	if ((worker->flags & WORKER_NOT_RUNNING) ||
-	    worker->task->se.sum_exec_runtime - worker->current_at <
+	if (READ_ONCE(worker->sleeping) ||
+	    (READ_ONCE(worker->flags) & WORKER_NOT_RUNNING) ||
+	    (READ_ONCE(pool->flags) & POOL_DISASSOCIATED))
+		return;
+
+	if (worker->task->se.sum_exec_runtime - READ_ONCE(worker->current_at) <
 	    (u64)thresh_us * NSEC_PER_USEC)
 		return;
 
 	spin_lock(&pool->lock);
-	if (!(worker->flags & (WORKER_NOT_RUNNING | WORKER_CPU_INTENSIVE))) {
+	if (!READ_ONCE(worker->sleeping) &&
+	    worker->current_pwq &&
+	    !(pool->flags & POOL_DISASSOCIATED) &&
+	    !(worker->flags & WORKER_NOT_RUNNING)) {
 		worker_set_flags(worker, WORKER_CPU_INTENSIVE);
 		if (need_more_worker(pool))
 			wake_up_worker(pool);

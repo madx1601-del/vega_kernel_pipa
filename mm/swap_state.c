@@ -138,6 +138,7 @@ int add_to_swap_cache(struct page *page, swp_entry_t entry, gfp_t gfp,
 	VM_BUG_ON_PAGE(PageSwapCache(page), page);
 	VM_BUG_ON_PAGE(!PageSwapBacked(page), page);
 
+	xas_set_update(&xas, workingset_update_node);
 	page_ref_add(page, nr);
 	SetPageSwapCache(page);
 
@@ -150,8 +151,11 @@ int add_to_swap_cache(struct page *page, swp_entry_t entry, gfp_t gfp,
 			VM_BUG_ON_PAGE(xas.xa_index != idx + i, page);
 			set_page_private(page + i, entry.val + i);
 			old = xas_store(&xas, page + i);
-			if (i == 0 && shadowp && xa_is_value(old))
-				*shadowp = old;
+			if (xa_is_value(old)) {
+				address_space->nrexceptional--;
+				if (i == 0 && shadowp)
+					*shadowp = old;
+			}
 			xas_next(&xas);
 		}
 		address_space->nrpages += nr;
@@ -185,15 +189,18 @@ void __delete_from_swap_cache(struct page *page, swp_entry_t entry,
 	VM_BUG_ON_PAGE(!PageSwapCache(page), page);
 	VM_BUG_ON_PAGE(PageWriteback(page), page);
 
+	xas_set_update(&xas, workingset_update_node);
 	for (i = 0; i < nr; i++) {
 		void *old = xas_store(&xas, i == 0 ? shadow : NULL);
 		VM_BUG_ON_PAGE(old != page + i, old);
 		set_page_private(page + i, 0);
-		if (i == 0 && shadow)
-			workingset_update_node(xas.xa_node);
 		xas_next(&xas);
 	}
 	ClearPageSwapCache(page);
+	if (shadow) {
+		address_space->nrexceptional++;
+		smp_wmb();
+	}
 	address_space->nrpages -= nr;
 	__mod_node_page_state(page_pgdat(page), NR_FILE_PAGES, -nr);
 	ADD_CACHE_INFO(del_total, nr);
@@ -378,6 +385,7 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 {
 	struct page *found_page, *new_page = NULL;
 	struct address_space *swapper_space = swap_address_space(entry);
+	void *shadow;
 	int err;
 	*new_page_allocated = false;
 
@@ -427,7 +435,7 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 			break;
 
 		/* May fail (-ENOMEM) if XArray node allocation failed. */
-		void *shadow = NULL;
+		shadow = NULL;
 
 		__SetPageLocked(new_page);
 		__SetPageSwapBacked(new_page);

@@ -3048,15 +3048,6 @@ static bool mglru_isolate_page(struct lruvec *lruvec, struct page *page,
 
 	success = lru_gen_del_page(lruvec, page, true);
 	VM_WARN_ON_ONCE_PAGE(!success, page);
-#ifdef CONFIG_MEMCG
-	{
-		int type = page_is_file_cache(page);
-		enum lru_list lru = type * LRU_INACTIVE_FILE;
-
-		mem_cgroup_update_lru_size(lruvec, lru, page_zonenum(page),
-					   -hpage_nr_pages(page));
-	}
-#endif
 	return true;
 }
 

@@ -51,6 +51,7 @@ struct lpm_cluster *lpm_root_node;
 
 static DEFINE_PER_CPU(struct lpm_cpu*, cpu_lpm);
 static bool suspend_in_progress;
+static DEFINE_PER_CPU(struct hrtimer, lpm_hrtimer);
 
 static void cluster_unprepare(struct lpm_cluster *cluster,
 		const struct cpumask *cpu, int child_idx, bool from_idle,
@@ -61,6 +62,9 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 
 static bool print_parsed_dt;
 module_param_named(print_parsed_dt, print_parsed_dt, bool, 0664);
+
+static bool sleep_disabled;
+module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
 
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
@@ -98,6 +102,111 @@ static int lpm_starting_cpu(unsigned int cpu)
 	cluster_unprepare(cluster, get_cpu_mask(cpu), NR_LPM_LEVELS, false,
 						0, true);
 	return 0;
+}
+
+static enum hrtimer_restart lpm_hrtimer_cb(struct hrtimer *h)
+{
+	return HRTIMER_NORESTART;
+}
+
+static void msm_pm_set_timer(uint32_t modified_time_us)
+{
+	struct hrtimer *t = this_cpu_ptr(&lpm_hrtimer);
+	u64 modified_time_ns = (u64)modified_time_us * NSEC_PER_USEC;
+	ktime_t modified_ktime = ns_to_ktime(modified_time_ns);
+
+	t->function = lpm_hrtimer_cb;
+	hrtimer_start(t, modified_ktime, HRTIMER_MODE_REL_PINNED);
+}
+
+static inline bool lpm_disallowed(s64 sleep_us, int cpu, struct lpm_cpu *pm_cpu)
+{
+	if (!cpu_isolated(cpu) && READ_ONCE(sleep_disabled))
+		return true;
+
+	if (sleep_us < 0)
+		return true;
+
+	return false;
+}
+
+static void calculate_next_wakeup(uint32_t *next_wakeup_us,
+				  uint32_t next_event_us,
+				  uint32_t lvl_latency_us,
+				  uint32_t sleep_us)
+{
+	if (next_event_us && next_event_us < sleep_us)
+		*next_wakeup_us = next_event_us > lvl_latency_us ?
+			next_event_us - lvl_latency_us : 0;
+	else
+		*next_wakeup_us = sleep_us > lvl_latency_us ?
+			sleep_us - lvl_latency_us : 0;
+}
+
+static int cpu_power_select(struct cpuidle_device *dev,
+		struct lpm_cpu *cpu, s64 sleep_us)
+{
+	int best_level = 0;
+	uint32_t latency_us = pm_qos_request_for_cpu(PM_QOS_CPU_DMA_LATENCY,
+							dev->cpu);
+	uint32_t modified_time_us = 0;
+	uint32_t next_event_us = 0;
+	uint32_t sleep_u32;
+	int i, idx_restrict;
+	uint32_t lvl_latency_us = 0;
+	uint32_t next_wakeup_us;
+	uint32_t max_residency;
+	struct power_params *pwr_params;
+
+	if (lpm_disallowed(sleep_us, dev->cpu, cpu))
+		goto done_select;
+
+	sleep_u32 = (uint32_t)min_t(s64, sleep_us, UINT_MAX);
+	next_wakeup_us = sleep_u32;
+
+	idx_restrict = cpu->nlevels + 1;
+	next_event_us = (uint32_t)min_t(s64,
+			max_t(s64, ktime_to_us(get_next_event_time(dev->cpu)), 0),
+			UINT_MAX);
+
+	for (i = 0; i < cpu->nlevels; i++) {
+		if (!lpm_cpu_mode_allow(dev->cpu, i, true))
+			continue;
+
+		pwr_params = &cpu->levels[i].pwr;
+		lvl_latency_us = pwr_params->exit_latency;
+		max_residency = pwr_params->max_residency;
+
+		if (latency_us < lvl_latency_us)
+			break;
+
+		calculate_next_wakeup(&next_wakeup_us, next_event_us,
+				      lvl_latency_us, sleep_u32);
+
+		if (i >= idx_restrict)
+			break;
+
+		best_level = i;
+
+		if (next_event_us && next_event_us < sleep_u32 &&
+		    next_event_us > lvl_latency_us && !i)
+			modified_time_us = next_event_us - lvl_latency_us;
+		else
+			modified_time_us = 0;
+
+		if (next_wakeup_us <= max_residency)
+			break;
+	}
+
+	if (modified_time_us)
+		msm_pm_set_timer(modified_time_us);
+
+done_select:
+	trace_cpu_power_select(best_level,
+			(u32)clamp_t(s64, sleep_us, 0, UINT_MAX),
+			latency_us, next_event_us);
+
+	return best_level;
 }
 
 static unsigned int get_next_online_cpu(bool from_idle)
@@ -420,7 +529,7 @@ unlock_and_return:
 static int psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 {
 	int affinity_level = 0, state_id = 0, power_state = 0;
-	int ret, success;
+	int ret;
 	/*
 	 * idx = 0 is the default LPM state
 	 */
@@ -441,8 +550,7 @@ static int psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 	affinity_level = PSCI_AFFINITY_LEVEL(affinity_level);
 	state_id += power_state + affinity_level + cpu->levels[idx].psci_id;
 
-	ret = !arm_cpuidle_suspend(state_id);
-	success = (ret == 0);
+	ret = arm_cpuidle_suspend(state_id);
 
 	if (from_idle && cpu->levels[idx].use_bc_timer)
 		tick_broadcast_exit();
@@ -453,21 +561,54 @@ static int psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 		struct cpuidle_device *dev, bool *stop_tick)
 {
-#ifdef CONFIG_NO_HZ_COMMON
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
 	ktime_t delta_next;
 	s64 duration_ns = tick_nohz_get_sleep_length(&delta_next);
 
+#ifdef CONFIG_NO_HZ_COMMON
 	if (duration_ns <= TICK_NSEC)
 		*stop_tick = false;
 #endif
 
-	return 0;
+	if (!cpu)
+		return 0;
+
+	return cpu_power_select(dev, cpu, duration_ns / NSEC_PER_USEC);
 }
 
 static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 		struct cpuidle_driver *drv, int idx)
 {
-	wfi();
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	const struct cpumask *cpumask = get_cpu_mask(dev->cpu);
+	ktime_t start = ktime_get();
+	uint64_t start_time = ktime_to_ns(start), end_time;
+	bool success = false;
+	int ret;
+
+	if (!cpu) {
+		wfi();
+		return idx;
+	}
+
+	cpu_prepare(cpu, idx, true);
+	cluster_prepare(cpu->parent, cpumask, idx, true, start_time);
+
+	trace_cpu_idle_enter(idx);
+	lpm_stats_cpu_enter(idx, start_time);
+
+	if (need_resched())
+		goto exit;
+
+	ret = psci_enter_sleep(cpu, idx, true);
+	success = (ret == 0);
+
+exit:
+	end_time = ktime_to_ns(ktime_get());
+	lpm_stats_cpu_exit(idx, end_time, success);
+
+	cluster_unprepare(cpu->parent, cpumask, idx, true, end_time, success);
+	cpu_unprepare(cpu, idx, true);
 	return idx;
 }
 
@@ -755,7 +896,12 @@ static const struct platform_s2idle_ops lpm_s2idle_ops = {
 static int lpm_probe(struct platform_device *pdev)
 {
 	int ret;
+	unsigned int cpu;
 	struct kobject *module_kobj = NULL;
+
+	for_each_possible_cpu(cpu)
+		hrtimer_init(per_cpu_ptr(&lpm_hrtimer, cpu), CLOCK_MONOTONIC,
+			     HRTIMER_MODE_REL);
 
 	get_online_cpus();
 	lpm_root_node = lpm_of_parse_cluster(pdev);

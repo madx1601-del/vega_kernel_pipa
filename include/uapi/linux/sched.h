@@ -32,6 +32,31 @@
 #define CLONE_IO		0x80000000	/* Clone io context */
 
 /*
+ * Arguments for clone3(2).
+ */
+#ifndef __ASSEMBLY__
+#include <linux/types.h>
+
+struct clone_args {
+	__aligned_u64 flags;
+	__aligned_u64 pidfd;
+	__aligned_u64 child_tid;
+	__aligned_u64 parent_tid;
+	__aligned_u64 exit_signal;
+	__aligned_u64 stack;
+	__aligned_u64 stack_size;
+	__aligned_u64 tls;
+	__aligned_u64 set_tid;
+	__aligned_u64 set_tid_size;
+	__aligned_u64 cgroup;
+};
+#endif /* __ASSEMBLY__ */
+
+#define CLONE_ARGS_SIZE_VER0 64 /* sizeof first published struct */
+#define CLONE_ARGS_SIZE_VER1 80 /* sizeof second published struct */
+#define CLONE_ARGS_SIZE_VER2 88 /* sizeof third published struct */
+
+/*
  * Scheduling policies
  */
 #define SCHED_NORMAL		0

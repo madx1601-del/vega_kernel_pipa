@@ -2513,6 +2513,65 @@ SYSCALL_DEFINE5(clone, unsigned long, clone_flags, unsigned long, newsp,
 }
 #endif
 
+/**
+ * sys_clone3 - create a new process with extended arguments
+ * @uargs: user pointer to struct clone_args
+ * @size:  size of struct clone_args passed by userspace
+ */
+SYSCALL_DEFINE2(clone3, struct clone_args __user *, uargs, size_t, size)
+{
+	struct clone_args args;
+	unsigned long clone_flags;
+	unsigned long stack_start = 0;
+	int __user *parent_tidptr;
+	int __user *child_tidptr;
+	int err;
+
+	if (unlikely(size < CLONE_ARGS_SIZE_VER0))
+		return -EINVAL;
+	if (unlikely(size > PAGE_SIZE))
+		return -E2BIG;
+
+	err = copy_struct_from_user(&args, sizeof(args), uargs, size);
+	if (err)
+		return err;
+
+	/* Unsupported newer clone3 extensions must fail explicitly. */
+	if (args.set_tid || args.set_tid_size || args.cgroup)
+		return -EINVAL;
+	if (args.flags & ~(u64)(0xffffff00ULL))
+		return -EINVAL;
+	if (args.flags & CSIGNAL)
+		return -EINVAL;
+	if (args.exit_signal & ~(u64)CSIGNAL)
+		return -EINVAL;
+	if ((args.stack != 0) != (args.stack_size != 0))
+		return -EINVAL;
+	if ((args.flags & CLONE_PIDFD) &&
+	    (args.flags & (CLONE_DETACHED | CLONE_PARENT_SETTID | CLONE_THREAD)))
+		return -EINVAL;
+	if ((args.flags & CLONE_PIDFD) && !args.pidfd)
+		return -EINVAL;
+
+	if (args.stack) {
+#ifdef CONFIG_STACK_GROWSUP
+		stack_start = args.stack;
+#else
+		if (args.stack + args.stack_size < args.stack)
+			return -EINVAL;
+		stack_start = args.stack + args.stack_size;
+#endif
+	}
+
+	clone_flags = (unsigned long)(args.flags | args.exit_signal);
+	parent_tidptr = (clone_flags & CLONE_PIDFD) ?
+		u64_to_user_ptr(args.pidfd) : u64_to_user_ptr(args.parent_tid);
+	child_tidptr = u64_to_user_ptr(args.child_tid);
+
+	return _do_fork(clone_flags, stack_start, (unsigned long)args.stack_size,
+			parent_tidptr, child_tidptr, (unsigned long)args.tls);
+}
+
 void walk_process_tree(struct task_struct *top, proc_visitor visitor, void *data)
 {
 	struct task_struct *leader, *parent, *child;

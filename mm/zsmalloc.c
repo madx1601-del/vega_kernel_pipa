@@ -37,7 +37,6 @@
  *	page_lock
  *	pool->lock
  *	class->lock
- *	zspage->lock
  */
 
 #include <linux/module.h>
@@ -251,15 +250,6 @@ struct zs_pool {
 	atomic_t compaction_in_progress;
 };
 
-#define ZS_PAGE_UNLOCKED	0
-#define ZS_PAGE_WRLOCKED	-1
-
-struct zspage_lock {
-	spinlock_t lock;
-	int cnt;
-	struct lockdep_map dep_map;
-};
-
 struct zspage {
 	struct {
 		unsigned int huge:HUGE_BITS;
@@ -271,86 +261,7 @@ struct zspage {
 	unsigned int freeobj;
 	struct page *first_page;
 	struct list_head list; /* fullness list */
-	struct zspage_lock zsl;
 };
-
-static void zspage_lock_init(struct zspage *zspage)
-{
-	static struct lock_class_key __key;
-	struct zspage_lock *zsl = &zspage->zsl;
-
-	lockdep_init_map(&zsl->dep_map, "zspage->lock", &__key, 0);
-	spin_lock_init(&zsl->lock);
-	zsl->cnt = ZS_PAGE_UNLOCKED;
-}
-
-/*
- * The zspage lock can be held from atomic contexts, but it needs to remain
- * preemptible when held for reading because it remains held outside of those
- * atomic contexts, otherwise we unnecessarily lose preemptibility.
- *
- * To achieve this, the following rules are enforced on readers and writers:
- *
- * - Writers are blocked by both writers and readers, while readers are only
- *   blocked by writers (i.e. normal rwlock semantics).
- *
- * - Writers are always atomic (to allow readers to spin waiting for them).
- *
- * - Writers always use trylock (as the lock may be held be sleeping readers).
- *
- * - Readers may spin on the lock (as they can only wait for atomic writers).
- *
- * - Readers may sleep while holding the lock (as writes only use trylock).
- */
-static void zspage_read_lock(struct zspage *zspage)
-{
-	struct zspage_lock *zsl = &zspage->zsl;
-
-	rwsem_acquire_read(&zsl->dep_map, 0, 0, _RET_IP_);
-
-	spin_lock(&zsl->lock);
-	zsl->cnt++;
-	spin_unlock(&zsl->lock);
-
-	lock_acquired(&zsl->dep_map, _RET_IP_);
-}
-
-static void zspage_read_unlock(struct zspage *zspage)
-{
-	struct zspage_lock *zsl = &zspage->zsl;
-
-	rwsem_release(&zsl->dep_map, 1, _RET_IP_);
-
-	spin_lock(&zsl->lock);
-	zsl->cnt--;
-	spin_unlock(&zsl->lock);
-}
-
-static __must_check bool zspage_write_trylock(struct zspage *zspage)
-{
-	struct zspage_lock *zsl = &zspage->zsl;
-
-	spin_lock(&zsl->lock);
-	if (zsl->cnt == ZS_PAGE_UNLOCKED) {
-		zsl->cnt = ZS_PAGE_WRLOCKED;
-		rwsem_acquire(&zsl->dep_map, 0, 1, _RET_IP_);
-		lock_acquired(&zsl->dep_map, _RET_IP_);
-		return true;
-	}
-
-	spin_unlock(&zsl->lock);
-	return false;
-}
-
-static void zspage_write_unlock(struct zspage *zspage)
-{
-	struct zspage_lock *zsl = &zspage->zsl;
-
-	rwsem_release(&zsl->dep_map, 1, _RET_IP_);
-
-	zsl->cnt = ZS_PAGE_UNLOCKED;
-	spin_unlock(&zsl->lock);
-}
 
 /* huge object: pages_per_zspage == 1 && maxobj_per_zspage == 1 */
 static void SetZsHugePage(struct zspage *zspage)
@@ -1045,7 +956,6 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
 
 	zspage->magic = ZSPAGE_MAGIC;
 	zspage->class = class->index;
-	zspage_lock_init(zspage);
 
 	for (i = 0; i < class->pages_per_zspage; i++) {
 		struct page *page;
@@ -1142,16 +1052,11 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 	struct size_class *class;
 	void *addr;
 
-	/* Guarantee we can get zspage from handle safely */
+	/* Make sure migration doesn't move any pages until zs_obj_read_end() */
 	read_lock(&pool->lock);
-	obj = handle_to_obj(handle);
 	obj = handle_to_obj(handle);
 	obj_to_location(obj, &page, &obj_idx);
 	zspage = get_zspage(page);
-
-	/* Make sure migration doesn't move any pages in this zspage */
-	zspage_read_lock(zspage);
-	read_unlock(&pool->lock);
 
 	class = zspage_class(pool, zspage);
 	off = offset_in_page(class->size * obj_idx);
@@ -1204,7 +1109,7 @@ void zs_obj_read_end(struct zs_pool *pool, unsigned long handle,
 		kunmap_atomic(handle_mem);
 	}
 
-	zspage_read_unlock(zspage);
+	read_unlock(&pool->lock);
 }
 EXPORT_SYMBOL_GPL(zs_obj_read_end);
 
@@ -1217,15 +1122,11 @@ void zs_obj_write(struct zs_pool *pool, unsigned long handle,
 	unsigned int obj_idx;
 	struct size_class *class;
 
-	/* Guarantee we can get zspage from handle safely */
+	/* Guarantee migration doesn't move any pages in this zspage */
 	read_lock(&pool->lock);
 	obj = handle_to_obj(handle);
 	obj_to_location(obj, &page, &obj_idx);
 	zspage = get_zspage(page);
-
-	/* Make sure migration doesn't move any pages in this zspage */
-	zspage_read_lock(zspage);
-	read_unlock(&pool->lock);
 
 	class = zspage_class(pool, zspage);
 	off = offset_in_page(class->size * obj_idx);
@@ -1252,7 +1153,7 @@ void zs_obj_write(struct zs_pool *pool, unsigned long handle,
 			       handle_mem + sizes[0], sizes[1]);
 	}
 
-	zspage_read_unlock(zspage);
+	read_unlock(&pool->lock);
 }
 EXPORT_SYMBOL_GPL(zs_obj_write);
 
@@ -1639,25 +1540,25 @@ static int putback_zspage(struct size_class *class, struct zspage *zspage)
  * To prevent zspage destroy during migration, zspage freeing should
  * hold locks of all pages in the zspage.
  */
-static void lock_zspage(struct zspage *zspage)
+static void lock_zspage(struct zs_pool *pool, struct zspage *zspage)
 {
 	struct page *curr_page, *page;
 
 	/*
 	 * Pages we haven't locked yet can be migrated off the list while we're
 	 * trying to lock them, so we need to be careful and only attempt to
-	 * lock each page under zspage_read_lock(). Otherwise, the page we lock
-	 * may no longer belong to the zspage. This means that we may wait for
-	 * the wrong page to unlock, so we must take a reference to the page
-	 * prior to waiting for it to unlock outside zspage_read_lock().
+	 * lock each page under read_lock(&pool->lock). Otherwise, the page we
+	 * lock may no longer belong to the zspage. This means that we may wait
+	 * for the wrong page to unlock, so we must take a reference to the page
+	 * prior to waiting for it to unlock outside pool->lock.
 	 */
 	while (1) {
-		zspage_read_lock(zspage);
+		read_lock(&pool->lock);
 		page = get_first_page(zspage);
 		if (trylock_page(page))
 			break;
 		get_page(page);
-		zspage_read_unlock(zspage);
+		read_unlock(&pool->lock);
 		wait_on_page_locked(page);
 		put_page(page);
 	}
@@ -1668,13 +1569,13 @@ static void lock_zspage(struct zspage *zspage)
 			curr_page = page;
 		} else {
 			get_page(page);
-			zspage_read_unlock(zspage);
+			read_unlock(&pool->lock);
 			wait_on_page_locked(page);
 			put_page(page);
-			zspage_read_lock(zspage);
+			read_lock(&pool->lock);
 		}
 	}
-	zspage_read_unlock(zspage);
+	read_unlock(&pool->lock);
 }
 #endif /* CONFIG_COMPACTION */
 
@@ -1775,15 +1676,10 @@ static int zs_page_migrate(struct address_space *mapping, struct page *newpage,
 	class = zspage_class(pool, zspage);
 
 	/*
-	 * the class lock protects zpage alloc/free in the zspage.
+	 * the class lock protects zpage alloc/free in the zspage, and
+	 * write_lock(&pool->lock) protects zpage access via zs_obj_read/write().
 	 */
 	spin_lock(&class->lock);
-	/* the zspage write_lock protects zpage access via zs_obj_read/write() */
-	if (!zspage_write_trylock(zspage)) {
-		spin_unlock(&class->lock);
-		write_unlock(&pool->lock);
-		return -EINVAL;
-	}
 
 	offset = get_first_obj_offset(page);
 	s_addr = kmap_atomic(page);
@@ -1815,7 +1711,6 @@ static int zs_page_migrate(struct address_space *mapping, struct page *newpage,
 	 */
 	write_unlock(&pool->lock);
 	spin_unlock(&class->lock);
-	zspage_write_unlock(zspage);
 
 	get_page(newpage);
 	if (page_zone(newpage) != page_zone(page)) {
@@ -1885,7 +1780,7 @@ static void async_free_zspage(struct work_struct *work)
 
 	list_for_each_entry_safe(zspage, tmp, &free_pages, list) {
 		list_del(&zspage->list);
-		lock_zspage(zspage);
+		lock_zspage(pool, zspage);
 
 		class = zspage_class(pool, zspage);
 		spin_lock(&class->lock);
@@ -1963,11 +1858,7 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 		if (!src_zspage)
 			break;
 
-		if (!zspage_write_trylock(src_zspage))
-			break;
-
 		migrate_zspage(pool, src_zspage, dst_zspage);
-		zspage_write_unlock(src_zspage);
 
 		fg = putback_zspage(class, src_zspage);
 		if (fg == ZS_INUSE_RATIO_0) {

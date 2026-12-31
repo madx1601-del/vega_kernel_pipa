@@ -2889,6 +2889,7 @@ static void inc_max_seq(struct lruvec *lruvec, unsigned long max_seq, bool can_s
 
 	WRITE_ONCE(lrugen->timestamps[next], jiffies);
 	smp_store_release(&lrugen->max_seq, lrugen->max_seq + 1);
+	this_cpu_inc(lru_gen_diag.inc_max_seq_cnt);
 unlock:
 	spin_unlock_irq(&lruvec->lru_lock);
 }
@@ -2977,12 +2978,14 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	bool completed = true;
 
 	VM_WARN_ON_ONCE(!current_is_kswapd());
+	this_cpu_inc(lru_gen_diag.age_node_calls);
 
 	/* Pass 1: check if any memcg needs aging (avoids 380x mm_list walks) */
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
 		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
 
+		this_cpu_inc(lru_gen_diag.age_node_memcgs);
 		age_lruvec(lruvec, sc, &need_walk, &any_swap);
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
 
@@ -2994,6 +2997,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 		unsigned long budget = msecs_to_jiffies(20);
 		unsigned long walk_seq;
 
+		this_cpu_inc(lru_gen_diag.age_node_walks);
 		walk_seq = READ_ONCE(lru_gen_global_walk_seq);
 		if (!walk_seq)
 			walk_seq = 1;
@@ -3132,9 +3136,10 @@ static void lru_gen_walk_pte_range(struct pglist_data *pgdat,
 			nr_targets = 0;
 		}
 
-		if (!ptep_clear_flush_young_notify(vma, addr, pte))
+		if (!ptep_clear_young_notify(vma, addr, pte))
 			continue;
 
+		this_cpu_inc(lru_gen_diag.walk_young);
 		batch_lruvec = t_lruvec;
 		targets[nr_targets++] = target;
 		if (nr_targets == LOOK_AROUND_BATCH) {
@@ -3246,6 +3251,7 @@ static void lru_gen_walk_mm_list(struct pglist_data *pgdat,
 	int remaining;
 
 	*completed = true;
+	this_cpu_inc(lru_gen_diag.walk_calls);
 
 	spin_lock(&lru_gen_mm_lock);
 	remaining = (int)min_t(long, max_t(long, atomic_long_read(&lru_gen_mm_count), 0), 512);
@@ -3282,6 +3288,7 @@ static void lru_gen_walk_mm_list(struct pglist_data *pgdat,
 		} else if (down_read_trylock(&mm->mmap_sem)) {
 			bool hit_deadline = false;
 
+			this_cpu_inc(lru_gen_diag.walk_mms);
 			for (vma = mm->mmap; vma; vma = vma->vm_next) {
 				if (vma->vm_flags & (VM_LOCKED | VM_SPECIAL |
 						     VM_HUGETLB | VM_IO |
@@ -3357,9 +3364,10 @@ void lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 		pteval = *p;
 		if (!pte_present(pteval) || !pte_young(pteval))
 			continue;
-		if (!ptep_clear_flush_young_notify(vma, a, p))
+		if (!ptep_clear_young_notify(vma, a, p))
 			continue;
 
+		this_cpu_inc(lru_gen_diag.look_around_young);
 		target = vm_normal_page(vma, a, pteval);
 		if (!target || !PageLRU(target) || PageUnevictable(target))
 			continue;
@@ -3413,6 +3421,7 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, int tier_idx)
 
 		WRITE_ONCE(lrugen->protected[hist][type][tier - 1],
 			   lrugen->protected[hist][type][tier - 1] + delta);
+		this_cpu_add(lru_gen_diag.protected_cnt[type], delta);
 		__mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
 		return true;
 	}
@@ -3512,6 +3521,8 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	}
 
 	item = current_is_kswapd() ? PGSCAN_KSWAPD : PGSCAN_DIRECT;
+	this_cpu_add(lru_gen_diag.scanned[type], scanned);
+	this_cpu_add(lru_gen_diag.isolated[type], isolated);
 	if (global_reclaim(sc)) {
 		__count_vm_events(item, isolated);
 		__count_vm_events(PGREFILL, sorted);
@@ -3565,12 +3576,15 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc,
 
 	if (!swappiness || swappiness == 1)
 		type = LRU_GEN_FILE;
-	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
+	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE]) {
 		type = LRU_GEN_ANON;
-	else if (swappiness == 200)
+		this_cpu_inc(lru_gen_diag.pick_anon_lag);
+	} else if (swappiness == 200)
 		type = LRU_GEN_ANON;
-	else
+	else {
 		type = get_type_to_scan(lruvec, swappiness, &tier);
+		this_cpu_inc(lru_gen_diag.pick_ctrl[type]);
+	}
 
 	for (i = !swappiness; i < ANON_AND_FILE; i++) {
 		if (tier < 0)
@@ -3897,14 +3911,94 @@ static ssize_t lru_gen_min_ttl_store(struct kobject *kobj,
 	return len;
 }
 
+DEFINE_PER_CPU(struct lru_gen_diag_pcpu, lru_gen_diag);
+
+static ssize_t lru_gen_diag_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	struct lru_gen_diag_pcpu sum = { { 0 } };
+	struct pglist_data *pgdat = NODE_DATA(0);
+	struct lruvec *root = mem_cgroup_lruvec(pgdat, NULL);
+	struct lru_gen_struct *lrugen = &root->lrugen;
+	unsigned long nr_root[MAX_NR_GENS][ANON_AND_FILE] = { { 0 } };
+	int cpu, gen, type, zone;
+
+	for_each_possible_cpu(cpu) {
+		struct lru_gen_diag_pcpu *d = per_cpu_ptr(&lru_gen_diag, cpu);
+
+		for (type = 0; type < ANON_AND_FILE; type++) {
+			sum.evicted[type] += READ_ONCE(d->evicted[type]);
+			sum.refaulted[type] += READ_ONCE(d->refaulted[type]);
+			sum.restored[type] += READ_ONCE(d->restored[type]);
+			sum.scanned[type] += READ_ONCE(d->scanned[type]);
+			sum.isolated[type] += READ_ONCE(d->isolated[type]);
+			sum.protected_cnt[type] += READ_ONCE(d->protected_cnt[type]);
+			sum.pick_ctrl[type] += READ_ONCE(d->pick_ctrl[type]);
+		}
+		sum.pick_anon_lag += READ_ONCE(d->pick_anon_lag);
+		sum.age_node_calls += READ_ONCE(d->age_node_calls);
+		sum.age_node_walks += READ_ONCE(d->age_node_walks);
+		sum.age_node_memcgs += READ_ONCE(d->age_node_memcgs);
+		sum.inc_max_seq_cnt += READ_ONCE(d->inc_max_seq_cnt);
+		sum.walk_calls += READ_ONCE(d->walk_calls);
+		sum.walk_mms += READ_ONCE(d->walk_mms);
+		sum.walk_young += READ_ONCE(d->walk_young);
+		sum.look_around_young += READ_ONCE(d->look_around_young);
+	}
+
+	for (gen = 0; gen < MAX_NR_GENS; gen++) {
+		for (type = 0; type < ANON_AND_FILE; type++) {
+			for (zone = 0; zone < MAX_NR_ZONES; zone++)
+				nr_root[gen][type] +=
+					max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
+		}
+	}
+
+	return scnprintf(buf, PAGE_SIZE,
+		"evicted anon=%lu file=%lu\n"
+		"refaulted anon=%lu file=%lu\n"
+		"restored anon=%lu file=%lu\n"
+		"scanned anon=%lu file=%lu\n"
+		"isolated anon=%lu file=%lu\n"
+		"protected anon=%lu file=%lu\n"
+		"pick_ctrl anon=%lu file=%lu pick_anon_lag=%lu\n"
+		"age_node calls=%lu walks=%lu memcgs=%lu inc_max_seq=%lu\n"
+		"walk calls=%lu mms=%lu young=%lu look_around_young=%lu mm_count=%ld\n"
+		"root_seq min_anon=%lu min_file=%lu max=%lu\n"
+		"root_anon_gen %lu %lu %lu %lu\n"
+		"root_file_gen %lu %lu %lu %lu\n",
+		sum.evicted[LRU_GEN_ANON], sum.evicted[LRU_GEN_FILE],
+		sum.refaulted[LRU_GEN_ANON], sum.refaulted[LRU_GEN_FILE],
+		sum.restored[LRU_GEN_ANON], sum.restored[LRU_GEN_FILE],
+		sum.scanned[LRU_GEN_ANON], sum.scanned[LRU_GEN_FILE],
+		sum.isolated[LRU_GEN_ANON], sum.isolated[LRU_GEN_FILE],
+		sum.protected_cnt[LRU_GEN_ANON], sum.protected_cnt[LRU_GEN_FILE],
+		sum.pick_ctrl[LRU_GEN_ANON], sum.pick_ctrl[LRU_GEN_FILE],
+		sum.pick_anon_lag,
+		sum.age_node_calls, sum.age_node_walks, sum.age_node_memcgs,
+		sum.inc_max_seq_cnt,
+		sum.walk_calls, sum.walk_mms, sum.walk_young,
+		sum.look_around_young, atomic_long_read(&lru_gen_mm_count),
+		READ_ONCE(lrugen->min_seq[LRU_GEN_ANON]),
+		READ_ONCE(lrugen->min_seq[LRU_GEN_FILE]),
+		READ_ONCE(lrugen->max_seq),
+		nr_root[0][LRU_GEN_ANON], nr_root[1][LRU_GEN_ANON],
+		nr_root[2][LRU_GEN_ANON], nr_root[3][LRU_GEN_ANON],
+		nr_root[0][LRU_GEN_FILE], nr_root[1][LRU_GEN_FILE],
+		nr_root[2][LRU_GEN_FILE], nr_root[3][LRU_GEN_FILE]);
+}
+
 static struct kobj_attribute lru_gen_enabled_attr =
 	__ATTR(enabled, 0644, lru_gen_enabled_show, lru_gen_enabled_store);
 static struct kobj_attribute lru_gen_min_ttl_attr =
 	__ATTR(min_ttl_ms, 0644, lru_gen_min_ttl_show, lru_gen_min_ttl_store);
+static struct kobj_attribute lru_gen_diag_attr =
+	__ATTR(diag, 0444, lru_gen_diag_show, NULL);
 
 static struct attribute *lru_gen_attrs[] = {
 	&lru_gen_enabled_attr.attr,
 	&lru_gen_min_ttl_attr.attr,
+	&lru_gen_diag_attr.attr,
 	NULL
 };
 

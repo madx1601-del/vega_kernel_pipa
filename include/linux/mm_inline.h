@@ -43,6 +43,27 @@ static __always_inline void __update_lru_size(struct lruvec *lruvec,
 extern bool lru_gen_enabled_flag;
 extern unsigned long lru_gen_caps;
 
+struct lru_gen_diag_pcpu {
+	unsigned long evicted[ANON_AND_FILE];
+	unsigned long refaulted[ANON_AND_FILE];
+	unsigned long restored[ANON_AND_FILE];
+	unsigned long scanned[ANON_AND_FILE];
+	unsigned long isolated[ANON_AND_FILE];
+	unsigned long protected_cnt[ANON_AND_FILE];
+	unsigned long pick_anon_lag;
+	unsigned long pick_ctrl[ANON_AND_FILE];
+	unsigned long age_node_calls;
+	unsigned long age_node_walks;
+	unsigned long age_node_memcgs;
+	unsigned long inc_max_seq_cnt;
+	unsigned long walk_calls;
+	unsigned long walk_mms;
+	unsigned long walk_young;
+	unsigned long look_around_young;
+};
+
+DECLARE_PER_CPU(struct lru_gen_diag_pcpu, lru_gen_diag);
+
 static inline bool lru_gen_enabled(void)
 {
 	return likely(READ_ONCE(lru_gen_enabled_flag));

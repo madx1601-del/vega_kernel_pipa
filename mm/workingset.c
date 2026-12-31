@@ -238,6 +238,7 @@ static void *lru_gen_eviction(struct page *page)
 
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
+	this_cpu_add(lru_gen_diag.evicted[type], delta);
 
 	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, !!refs);
 }
@@ -279,10 +280,12 @@ static void lru_gen_refault(struct page *page, void *shadow)
 	tier = lru_tier_from_refs(refs);
 
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	this_cpu_add(lru_gen_diag.refaulted[type], delta);
 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT, delta);
 
 	if (lru_gen_in_fault() || refs == BIT(LRU_REFS_WIDTH)) {
 		SetPageWorkingset(page);
+		this_cpu_add(lru_gen_diag.restored[type], delta);
 		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
 	}
 unlock:

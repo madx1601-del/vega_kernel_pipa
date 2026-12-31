@@ -2598,6 +2598,7 @@ static DEFINE_MUTEX(lru_gen_state_mutex);
 static DEFINE_SPINLOCK(lru_gen_mm_lock);
 static LIST_HEAD(lru_gen_mm_list);
 static atomic_long_t lru_gen_mm_count = ATOMIC_INIT(0);
+static unsigned long lru_gen_global_walk_seq;
 
 void lru_gen_init_mm(struct mm_struct *mm)
 {
@@ -2692,14 +2693,16 @@ static void read_ctrl_pos(struct lruvec *lruvec, int type, int tier, int gain,
 			  struct ctrl_pos *pos)
 {
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	int hist = lru_hist_from_seq(lrugen->min_seq[type]);
+	int h;
 
-	pos->refaulted = lrugen->avg_refaulted[type][tier] +
-			 atomic_long_read(&lrugen->refaulted[hist][type][tier]);
-	pos->total = lrugen->avg_total[type][tier] +
-		     atomic_long_read(&lrugen->evicted[hist][type][tier]);
-	if (tier)
-		pos->total += lrugen->protected[hist][type][tier - 1];
+	pos->refaulted = lrugen->avg_refaulted[type][tier];
+	pos->total = lrugen->avg_total[type][tier];
+	for (h = 0; h < NR_HIST_GENS; h++) {
+		pos->refaulted += atomic_long_read(&lrugen->refaulted[h][type][tier]);
+		pos->total += atomic_long_read(&lrugen->evicted[h][type][tier]);
+		if (tier)
+			pos->total += lrugen->protected[h][type][tier - 1];
+	}
 	pos->gain = gain;
 }
 
@@ -2707,37 +2710,38 @@ static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
 {
 	int hist, tier;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	bool clear = carryover ? NR_HIST_GENS == 1 : NR_HIST_GENS > 1;
-	unsigned long seq = carryover ? lrugen->min_seq[type] : lrugen->max_seq + 1;
+	unsigned long seq;
 
 	lockdep_assert_held(&lruvec->lru_lock);
 
-	if (!carryover && !clear)
+	/*
+	 * With NR_HIST_GENS == MAX_NR_GENS, buckets are matched 1-to-1 by
+	 * evicted_seq and summed in read_ctrl_pos(). Fold into avg_* only
+	 * right before clearing the oldest bucket in inc_max_seq().
+	 */
+	if (NR_HIST_GENS > 1 && carryover)
 		return;
 
+	seq = carryover ? lrugen->min_seq[type] : lrugen->max_seq + 1;
 	hist = lru_hist_from_seq(seq);
 
 	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
-		if (carryover) {
-			unsigned long sum;
+		unsigned long sum;
 
-			sum = lrugen->avg_refaulted[type][tier] +
-			      atomic_long_read(&lrugen->refaulted[hist][type][tier]);
-			WRITE_ONCE(lrugen->avg_refaulted[type][tier], sum / 2);
+		sum = lrugen->avg_refaulted[type][tier] +
+		      atomic_long_read(&lrugen->refaulted[hist][type][tier]);
+		WRITE_ONCE(lrugen->avg_refaulted[type][tier], sum / 2);
 
-			sum = lrugen->avg_total[type][tier] +
-			      atomic_long_read(&lrugen->evicted[hist][type][tier]);
-			if (tier)
-				sum += lrugen->protected[hist][type][tier - 1];
-			WRITE_ONCE(lrugen->avg_total[type][tier], sum / 2);
-		}
+		sum = lrugen->avg_total[type][tier] +
+		      atomic_long_read(&lrugen->evicted[hist][type][tier]);
+		if (tier)
+			sum += lrugen->protected[hist][type][tier - 1];
+		WRITE_ONCE(lrugen->avg_total[type][tier], sum / 2);
 
-		if (clear) {
-			atomic_long_set(&lrugen->refaulted[hist][type][tier], 0);
-			atomic_long_set(&lrugen->evicted[hist][type][tier], 0);
-			if (tier)
-				WRITE_ONCE(lrugen->protected[hist][type][tier - 1], 0);
-		}
+		atomic_long_set(&lrugen->refaulted[hist][type][tier], 0);
+		atomic_long_set(&lrugen->evicted[hist][type][tier], 0);
+		if (tier)
+			WRITE_ONCE(lrugen->protected[hist][type][tier - 1], 0);
 	}
 }
 
@@ -2914,11 +2918,13 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 static bool lru_gen_promote_targets_lruvec(struct lruvec *lruvec,
 					   struct page **targets,
 					   int nr_targets, bool wait_lock);
-static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
+static void lru_gen_walk_mm_list(struct pglist_data *pgdat,
+				 struct lruvec *lruvec, struct scan_control *sc,
 				 unsigned long max_seq, bool can_swap,
 				 unsigned long budget_jiffies, bool *completed);
 
-static void age_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+static void age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
+		       bool *need_walk, bool *any_swap)
 {
 	bool need_aging;
 	unsigned long nr_to_scan;
@@ -2931,20 +2937,11 @@ static void age_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	if (!need_aging)
 		return;
 
-	if (lru_gen_mm_walk_enabled() &&
-	    (current_is_kswapd() ||
-	     (global_reclaim(sc) && (sc->gfp_mask & __GFP_FS)))) {
-		bool completed = true;
-		unsigned long budget = current_is_kswapd() ?
-				       msecs_to_jiffies(20) :
-				       msecs_to_jiffies(4);
-
-		lru_gen_walk_mm_list(lruvec, sc, max_seq, !!swappiness,
-				     budget ? budget : 1, &completed);
-		if (!completed && current_is_kswapd() &&
-		    sc->priority >= DEF_PRIORITY - 2 &&
-		    min_seq[!swappiness] + MIN_NR_GENS <= max_seq)
-			return;
+	if (need_walk) {
+		*need_walk = true;
+		if (swappiness)
+			*any_swap = true;
+		return;
 	}
 
 	inc_max_seq(lruvec, max_seq, swappiness);
@@ -2953,14 +2950,47 @@ static void age_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
+	bool need_walk = false;
+	bool any_swap = false;
+	bool completed = true;
 
 	VM_WARN_ON_ONCE(!current_is_kswapd());
+
+	/* Pass 1: check if any memcg needs aging (avoids 380x mm_list walks) */
+	memcg = mem_cgroup_iter(NULL, NULL, NULL);
+	do {
+		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
+
+		age_lruvec(lruvec, sc, &need_walk, &any_swap);
+	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
+
+	if (!need_walk)
+		return;
+
+	/* Pass 2: walk all live mms ONCE globally for this pgdat */
+	if (lru_gen_mm_walk_enabled()) {
+		unsigned long budget = msecs_to_jiffies(20);
+		unsigned long walk_seq;
+
+		walk_seq = READ_ONCE(lru_gen_global_walk_seq);
+		if (!walk_seq)
+			walk_seq = 1;
+		lru_gen_walk_mm_list(pgdat, NULL, sc, walk_seq, any_swap,
+				     budget ? budget : 1, &completed);
+		if (completed)
+			WRITE_ONCE(lru_gen_global_walk_seq,
+				   (walk_seq + 1) ? (walk_seq + 1) : 1);
+	}
+
+	/* Pass 3: advance max_seq on each lruvec needing aging */
+	if (!completed && sc->priority >= DEF_PRIORITY - 2)
+		return;
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
 		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
 
-		age_lruvec(lruvec, sc);
+		age_lruvec(lruvec, sc, NULL, NULL);
 		cond_resched();
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
 }
@@ -3038,7 +3068,8 @@ static void lru_gen_promote_targets(struct page *page, struct page **targets,
 	rcu_read_unlock();
 }
 
-static void lru_gen_walk_pte_range(struct lruvec *lruvec,
+static void lru_gen_walk_pte_range(struct pglist_data *pgdat,
+				   struct lruvec *filter_lruvec,
 				   struct vm_area_struct *vma, pmd_t *pmd,
 				   unsigned long addr, unsigned long end)
 {
@@ -3046,6 +3077,7 @@ static void lru_gen_walk_pte_range(struct lruvec *lruvec,
 	spinlock_t *ptl = pte_lockptr(mm, pmd);
 	struct page *targets[LOOK_AROUND_BATCH];
 	struct page *pinned[LOOK_AROUND_BATCH];
+	struct lruvec *batch_lruvec = filter_lruvec;
 	int nr_targets = 0, nr_pinned = 0, i;
 	pte_t *start_pte, *pte;
 
@@ -3056,6 +3088,7 @@ static void lru_gen_walk_pte_range(struct lruvec *lruvec,
 	for (; addr < end; addr += PAGE_SIZE, pte++) {
 		pte_t pteval = READ_ONCE(*pte);
 		struct page *target;
+		struct lruvec *t_lruvec;
 
 		if (!pte_present(pteval) || !pte_young(pteval))
 			continue;
@@ -3064,20 +3097,36 @@ static void lru_gen_walk_pte_range(struct lruvec *lruvec,
 		if (!target || !PageLRU(target) || PageUnevictable(target))
 			continue;
 
+		rcu_read_lock();
+		t_lruvec = mem_cgroup_page_lruvec(target, pgdat);
+		rcu_read_unlock();
+		if (filter_lruvec && t_lruvec != filter_lruvec)
+			continue;
+		if (batch_lruvec && t_lruvec != batch_lruvec && nr_targets) {
+			if (!lru_gen_promote_targets_lruvec(batch_lruvec,
+							    targets,
+							    nr_targets, false))
+				goto slow_pin;
+			nr_targets = 0;
+		}
+
 		if (!ptep_clear_flush_young_notify(vma, addr, pte))
 			continue;
 
+		batch_lruvec = t_lruvec;
 		targets[nr_targets++] = target;
 		if (nr_targets == LOOK_AROUND_BATCH) {
-			if (!lru_gen_promote_targets_lruvec(lruvec, targets,
+			if (!lru_gen_promote_targets_lruvec(batch_lruvec,
+							    targets,
 							    nr_targets, false))
 				goto slow_pin;
 			nr_targets = 0;
 		}
 	}
 
-	if (nr_targets &&
-	    !lru_gen_promote_targets_lruvec(lruvec, targets, nr_targets, false))
+	if (nr_targets && batch_lruvec &&
+	    !lru_gen_promote_targets_lruvec(batch_lruvec, targets,
+					    nr_targets, false))
 		goto slow_pin;
 
 	pte_unmap(start_pte);
@@ -3092,14 +3141,17 @@ slow_pin:
 	pte_unmap(start_pte);
 	spin_unlock(ptl);
 
-	if (nr_pinned) {
-		lru_gen_promote_targets_lruvec(lruvec, pinned, nr_pinned, true);
-		for (i = 0; i < nr_pinned; i++)
-			put_page(pinned[i]);
+	if (nr_pinned && batch_lruvec) {
+		lru_gen_promote_targets_lruvec(batch_lruvec, pinned,
+					       nr_pinned, true);
 	}
+	for (i = 0; i < nr_pinned; i++)
+		put_page(pinned[i]);
 }
 
-static void lru_gen_walk_vma(struct lruvec *lruvec, struct vm_area_struct *vma,
+static void lru_gen_walk_vma(struct pglist_data *pgdat,
+			     struct lruvec *filter_lruvec,
+			     struct vm_area_struct *vma,
 			     unsigned long deadline)
 {
 	struct mm_struct *mm = vma->vm_mm;
@@ -3145,7 +3197,9 @@ static void lru_gen_walk_vma(struct lruvec *lruvec, struct vm_area_struct *vma,
 					    pmd_trans_huge(pmdval))
 						continue;
 
-					lru_gen_walk_pte_range(lruvec, vma, pmd,
+					lru_gen_walk_pte_range(pgdat,
+							       filter_lruvec,
+							       vma, pmd,
 							       pmd_addr,
 							       pmd_next);
 					cond_resched();
@@ -3159,12 +3213,13 @@ static void lru_gen_walk_vma(struct lruvec *lruvec, struct vm_area_struct *vma,
 	} while (pgd++, pgd_addr = pgd_next, pgd_addr != end);
 }
 
-static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
+static void lru_gen_walk_mm_list(struct pglist_data *pgdat,
+				 struct lruvec *lruvec, struct scan_control *sc,
 				 unsigned long max_seq, bool can_swap,
 				 unsigned long budget_jiffies, bool *completed)
 {
-	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	unsigned short memcg_id = mem_cgroup_id(memcg);
+	struct mem_cgroup *memcg = lruvec ? lruvec_memcg(lruvec) : NULL;
+	unsigned short memcg_id = lruvec ? mem_cgroup_id(memcg) : 0;
 	unsigned long deadline = jiffies + budget_jiffies;
 	int remaining;
 
@@ -3198,7 +3253,7 @@ static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
 		}
 		spin_unlock(&lru_gen_mm_lock);
 
-		if (!mem_cgroup_disabled() && memcg &&
+		if (lruvec && !mem_cgroup_disabled() && memcg &&
 		    !mm_match_cgroup(mm, memcg)) {
 			mark_walked = true;
 		} else if (down_read_trylock(&mm->mmap_sem)) {
@@ -3214,7 +3269,7 @@ static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
 					continue;
 				if (!can_swap && vma_is_anonymous(vma))
 					continue;
-				lru_gen_walk_vma(lruvec, vma, deadline);
+				lru_gen_walk_vma(pgdat, lruvec, vma, deadline);
 				if (time_after_eq(jiffies, deadline)) {
 					hit_deadline = true;
 					break;
@@ -3603,7 +3658,8 @@ static unsigned long get_nr_to_scan(struct lruvec *lruvec,
 		bool completed = true;
 		unsigned long budget = msecs_to_jiffies(4);
 
-		lru_gen_walk_mm_list(lruvec, sc, max_seq, can_swap,
+		lru_gen_walk_mm_list(lruvec_pgdat(lruvec), lruvec, sc,
+				     max_seq, can_swap,
 				     budget ? budget : 1, &completed);
 	}
 	inc_max_seq(lruvec, max_seq, can_swap);

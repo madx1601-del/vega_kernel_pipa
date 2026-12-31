@@ -274,7 +274,7 @@ static void lru_gen_refault(struct page *page, void *shadow)
 	     (EVICTION_MASK >> LRU_REFS_WIDTH)) >= NR_HIST_GENS)
 		goto unlock;
 
-	hist = lru_hist_from_seq(min_seq);
+	hist = lru_hist_from_seq(token >> LRU_REFS_WIDTH);
 	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + workingset;
 	tier = lru_tier_from_refs(refs);
 

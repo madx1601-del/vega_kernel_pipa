@@ -4144,12 +4144,8 @@ int dev_weight_rx_bias __read_mostly = 1;  /* bias for backlog weight */
 int dev_weight_tx_bias __read_mostly = 1;  /* bias for output_queue quota */
 int dev_rx_weight __read_mostly = 64;
 int dev_tx_weight __read_mostly = 64;
-/* Maximum number of GRO_NORMAL skbs to batch up for list-RX.
- * Default to 1 because qcacld-3.0's dp_rx_thread uses a dummy napi_struct
- * that is never polled (no napi_complete_done/__napi_poll), so values > 1
- * stall GRO_NORMAL TCP packets in napi->rx_list until the batch fills.
- */
-int gro_normal_batch __read_mostly = 1;
+/* Maximum number of GRO_NORMAL skbs to batch up for list-RX */
+int gro_normal_batch __read_mostly = 8;
 
 /* Called with irq disabled */
 static inline void ____napi_schedule(struct softnet_data *sd,
@@ -5608,10 +5604,13 @@ static void __napi_gro_flush_chain(struct napi_struct *napi, u32 index,
  * youngest packets at the head of it.
  * Complete skbs in reverse order to reduce latencies.
  */
+static void gro_normal_list(struct napi_struct *napi);
+
 void napi_gro_flush(struct napi_struct *napi, bool flush_old)
 {
 	u32 i;
 
+	gro_normal_list(napi);
 	for (i = 0; i < GRO_HASH_BUCKETS; i++) {
 		if (test_bit(i, &napi->gro_bitmask))
 			__napi_gro_flush_chain(napi, i, flush_old);
@@ -5870,15 +5869,18 @@ static void gro_normal_list(struct napi_struct *napi)
 	napi->rx_count = 0;
 }
 
+/* Flush pending GRO_NORMAL SKBs for drivers using an unpolled NAPI context. */
+void napi_gro_normal_flush(struct napi_struct *napi)
+{
+	gro_normal_list(napi);
+}
+EXPORT_SYMBOL(napi_gro_normal_flush);
+
 /* Queue one GRO_NORMAL SKB up for list processing. If batch size exceeded,
  * pass the whole batch up to the stack.
  */
 static void gro_normal_one(struct napi_struct *napi, struct sk_buff *skb)
 {
-	if (gro_normal_batch <= 1) {
-		netif_receive_skb_internal(skb);
-		return;
-	}
 	list_add_tail(&skb->list, &napi->rx_list);
 	if (++napi->rx_count >= gro_normal_batch)
 		gro_normal_list(napi);

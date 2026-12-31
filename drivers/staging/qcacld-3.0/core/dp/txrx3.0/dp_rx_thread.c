@@ -484,6 +484,10 @@ static int dp_rx_thread_sub_loop(struct dp_rx_thread *rx_thread, bool *shutdown)
 					&rx_thread->event_flag)) {
 			dp_rx_thread_gro_flush(rx_thread);
 			qdf_atomic_set(&rx_thread->gro_flush_ind, 0);
+		} else if (READ_ONCE(rx_thread->napi.rx_count)) {
+			local_bh_disable();
+			napi_gro_normal_flush(&rx_thread->napi);
+			local_bh_enable();
 		}
 
 		if (qdf_atomic_test_and_clear_bit(RX_VDEV_DEL_EVENT,

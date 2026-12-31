@@ -1550,7 +1550,9 @@ static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 
 	if (hdd_get_current_throughput_level(hdd_ctx) == PLD_BUS_WIDTH_IDLE ||
 	    !rx_aggregation || gro_disallowed) {
-		if (gro_res != GRO_DROP && gro_res != GRO_NORMAL) {
+		if (gro_res == GRO_NORMAL) {
+			napi_gro_normal_flush(napi_to_use);
+		} else if (gro_res != GRO_DROP) {
 			adapter->hdd_stats.tx_rx_stats.
 					rx_gro_low_tput_flush++;
 			napi_gro_flush(napi_to_use, false);
@@ -1597,7 +1599,9 @@ static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 	gro_res = napi_gro_receive(napi_to_use, skb);
 
 	if (hdd_get_current_throughput_level(hdd_ctx) == PLD_BUS_WIDTH_IDLE) {
-		if (gro_res != GRO_DROP && gro_res != GRO_NORMAL) {
+		if (gro_res == GRO_NORMAL) {
+			napi_gro_normal_flush(napi_to_use);
+		} else if (gro_res != GRO_DROP) {
 			adapter->hdd_stats.tx_rx_stats.rx_gro_low_tput_flush++;
 			napi_gro_flush(napi_to_use, false);
 		}

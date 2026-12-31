@@ -2911,9 +2911,9 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 	return false;
 }
 
-static void lru_gen_promote_targets_lruvec(struct lruvec *lruvec,
+static bool lru_gen_promote_targets_lruvec(struct lruvec *lruvec,
 					   struct page **targets,
-					   int nr_targets);
+					   int nr_targets, bool wait_lock);
 static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
 				 unsigned long max_seq, bool can_swap,
 				 unsigned long budget_jiffies, bool *completed);
@@ -2967,16 +2967,18 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 
 #define LOOK_AROUND_BATCH	16
 
-static void lru_gen_promote_targets_lruvec(struct lruvec *lruvec,
+static bool lru_gen_promote_targets_lruvec(struct lruvec *lruvec,
 					   struct page **targets,
-					   int nr_targets)
+					   int nr_targets, bool wait_lock)
 {
 	unsigned long flags;
 	struct lru_gen_struct *lrugen;
 	int new_gen, i;
 
-	if (!spin_trylock_irqsave(&lruvec->lru_lock, flags))
-		return;
+	if (wait_lock)
+		spin_lock_irqsave(&lruvec->lru_lock, flags);
+	else if (!spin_trylock_irqsave(&lruvec->lru_lock, flags))
+		return false;
 
 	lrugen = &lruvec->lrugen;
 	new_gen = lru_gen_from_seq(READ_ONCE(lrugen->max_seq));
@@ -3022,6 +3024,7 @@ static void lru_gen_promote_targets_lruvec(struct lruvec *lruvec,
 	}
 
 	spin_unlock_irqrestore(&lruvec->lru_lock, flags);
+	return true;
 }
 
 static void lru_gen_promote_targets(struct page *page, struct page **targets,
@@ -3031,7 +3034,7 @@ static void lru_gen_promote_targets(struct page *page, struct page **targets,
 
 	rcu_read_lock();
 	lruvec = mem_cgroup_page_lruvec(page, page_pgdat(page));
-	lru_gen_promote_targets_lruvec(lruvec, targets, nr_targets);
+	lru_gen_promote_targets_lruvec(lruvec, targets, nr_targets, false);
 	rcu_read_unlock();
 }
 
@@ -3042,7 +3045,8 @@ static void lru_gen_walk_pte_range(struct lruvec *lruvec,
 	struct mm_struct *mm = vma->vm_mm;
 	spinlock_t *ptl = pte_lockptr(mm, pmd);
 	struct page *targets[LOOK_AROUND_BATCH];
-	int nr_targets = 0;
+	struct page *pinned[LOOK_AROUND_BATCH];
+	int nr_targets = 0, nr_pinned = 0, i;
 	pte_t *start_pte, *pte;
 
 	if (!spin_trylock(ptl))
@@ -3065,17 +3069,34 @@ static void lru_gen_walk_pte_range(struct lruvec *lruvec,
 
 		targets[nr_targets++] = target;
 		if (nr_targets == LOOK_AROUND_BATCH) {
-			lru_gen_promote_targets_lruvec(lruvec, targets,
-						       nr_targets);
+			if (!lru_gen_promote_targets_lruvec(lruvec, targets,
+							    nr_targets, false))
+				goto slow_pin;
 			nr_targets = 0;
 		}
 	}
 
-	if (nr_targets)
-		lru_gen_promote_targets_lruvec(lruvec, targets, nr_targets);
+	if (nr_targets &&
+	    !lru_gen_promote_targets_lruvec(lruvec, targets, nr_targets, false))
+		goto slow_pin;
 
 	pte_unmap(start_pte);
 	spin_unlock(ptl);
+	return;
+
+slow_pin:
+	for (i = 0; i < nr_targets; i++) {
+		if (get_page_unless_zero(targets[i]))
+			pinned[nr_pinned++] = targets[i];
+	}
+	pte_unmap(start_pte);
+	spin_unlock(ptl);
+
+	if (nr_pinned) {
+		lru_gen_promote_targets_lruvec(lruvec, pinned, nr_pinned, true);
+		for (i = 0; i < nr_pinned; i++)
+			put_page(pinned[i]);
+	}
 }
 
 static void lru_gen_walk_vma(struct lruvec *lruvec, struct vm_area_struct *vma,
@@ -3084,41 +3105,41 @@ static void lru_gen_walk_vma(struct lruvec *lruvec, struct vm_area_struct *vma,
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long pgd_addr = vma->vm_start;
 	unsigned long end = vma->vm_end;
+	unsigned long pgd_next, p4d_next, pud_next, pmd_next;
 	pgd_t *pgd = pgd_offset(mm, pgd_addr);
 
 	do {
-		unsigned long pgd_next = pgd_addr_end(pgd_addr, end);
 		unsigned long p4d_addr = pgd_addr;
 		p4d_t *p4d;
 
+		pgd_next = pgd_addr_end(pgd_addr, end);
 		if (pgd_none(*pgd) || pgd_bad(*pgd))
 			continue;
 
 		p4d = p4d_offset(pgd, p4d_addr);
 		do {
-			unsigned long p4d_next = p4d_addr_end(p4d_addr, pgd_next);
 			unsigned long pud_addr = p4d_addr;
 			pud_t *pud;
 
+			p4d_next = p4d_addr_end(p4d_addr, pgd_next);
 			if (p4d_none(*p4d) || p4d_bad(*p4d))
 				continue;
 
 			pud = pud_offset(p4d, pud_addr);
 			do {
-				unsigned long pud_next =
-					pud_addr_end(pud_addr, p4d_next);
 				unsigned long pmd_addr = pud_addr;
 				pmd_t *pmd;
 
+				pud_next = pud_addr_end(pud_addr, p4d_next);
 				if (pud_none(*pud) || pud_bad(*pud))
 					continue;
 
 				pmd = pmd_offset(pud, pmd_addr);
 				do {
-					unsigned long pmd_next =
-						pmd_addr_end(pmd_addr, pud_next);
 					pmd_t pmdval = READ_ONCE(*pmd);
 
+					pmd_next = pmd_addr_end(pmd_addr,
+								pud_next);
 					if (pmd_none(pmdval) ||
 					    pmd_bad(pmdval) ||
 					    pmd_trans_huge(pmdval))
@@ -3156,6 +3177,7 @@ static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
 	while (remaining-- > 0) {
 		struct mm_struct *mm;
 		struct vm_area_struct *vma;
+		bool mark_walked = false;
 
 		spin_lock(&lru_gen_mm_lock);
 		if (list_empty(&lru_gen_mm_list)) {
@@ -3174,17 +3196,14 @@ static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
 			spin_unlock(&lru_gen_mm_lock);
 			continue;
 		}
-		mm->lru_gen_seq = max_seq;
-		mm->lru_gen_memcg = memcg_id;
 		spin_unlock(&lru_gen_mm_lock);
 
 		if (!mem_cgroup_disabled() && memcg &&
 		    !mm_match_cgroup(mm, memcg)) {
-			mmput_async(mm);
-			continue;
-		}
+			mark_walked = true;
+		} else if (down_read_trylock(&mm->mmap_sem)) {
+			bool hit_deadline = false;
 
-		if (down_read_trylock(&mm->mmap_sem)) {
 			for (vma = mm->mmap; vma; vma = vma->vm_next) {
 				if (vma->vm_flags & (VM_LOCKED | VM_SPECIAL |
 						     VM_HUGETLB | VM_IO |
@@ -3196,10 +3215,21 @@ static void lru_gen_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc,
 				if (!can_swap && vma_is_anonymous(vma))
 					continue;
 				lru_gen_walk_vma(lruvec, vma, deadline);
-				if (time_after_eq(jiffies, deadline))
+				if (time_after_eq(jiffies, deadline)) {
+					hit_deadline = true;
 					break;
+				}
 			}
 			up_read(&mm->mmap_sem);
+			if (!hit_deadline)
+				mark_walked = true;
+		}
+
+		if (mark_walked) {
+			spin_lock(&lru_gen_mm_lock);
+			mm->lru_gen_seq = max_seq;
+			mm->lru_gen_memcg = memcg_id;
+			spin_unlock(&lru_gen_mm_lock);
 		}
 		mmput_async(mm);
 

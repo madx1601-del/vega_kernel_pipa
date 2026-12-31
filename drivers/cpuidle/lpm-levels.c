@@ -105,6 +105,11 @@ module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
 static unsigned int pred_long_thresh = 2;
 module_param_named(pred_long_thresh, pred_long_thresh, uint, 0664);
 
+static unsigned int active_window_us = 8000;
+module_param_named(active_window_us, active_window_us, uint, 0664);
+
+static atomic64_t lpm_last_short_ns = ATOMIC64_INIT(0);
+
 static unsigned int deep_min_sleep_us = 0;
 module_param_named(deep_min_sleep_us, deep_min_sleep_us, uint, 0664);
 
@@ -204,6 +209,7 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	uint32_t max_residency;
 	struct power_params *pwr_params;
 	bool vetoed = false;
+	bool window_veto = false;
 
 	pred->tick_veto = false;
 	pred->expected_us = 0;
@@ -235,17 +241,32 @@ static int cpu_power_select(struct cpuidle_device *dev,
 			break;
 
 		/*
-		 * TEO-style rolling wakeup history: keep C0 WFI when recent
-		 * measured sleeps shorter than deep_min_res dominate, without
-		 * letting a single long pause wipe IPC burst history.
+		 * Cross-CPU active-burst window + per-CPU TEO rolling history:
+		 * keep C0 WFI across all non-isolated cores during active IPC,
+		 * Binder, or app-launch bursts (avoiding cold-core C1 migration
+		 * stalls) while letting Doze/idle enter C1 after active_window_us
+		 * with zero extra tick-veto storms.
 		 */
 		if (i > 0 && READ_ONCE(prediction) &&
-		    !cpu_isolated(dev->cpu) &&
-		    lpm_pred_short_count(pred, deep_min_res) >=
-			clamp_t(unsigned int, READ_ONCE(pred_short_thresh),
-				1U, LPM_HIST_LEN)) {
-			vetoed = true;
-			break;
+		    !cpu_isolated(dev->cpu)) {
+			unsigned int win_us = READ_ONCE(active_window_us);
+
+			if (win_us) {
+				u64 last = (u64)atomic64_read(&lpm_last_short_ns);
+				u64 now = ktime_get_mono_fast_ns();
+
+				if (last && (s64)(now - last) <
+				    (s64)win_us * NSEC_PER_USEC) {
+					window_veto = true;
+					break;
+				}
+			}
+			if (lpm_pred_short_count(pred, deep_min_res) >=
+			    clamp_t(unsigned int, READ_ONCE(pred_short_thresh),
+				    1U, LPM_HIST_LEN)) {
+				vetoed = true;
+				break;
+			}
 		}
 
 		calculate_next_wakeup(&next_wakeup_us, next_event_us,
@@ -279,7 +300,7 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	 * up to LPM_HIST_LEN ticks to drain the short-sleep history and
 	 * re-enter C1 promptly once the core goes quiet.
 	 */
-	if (vetoed && !tick_nohz_tick_stopped() &&
+	if (vetoed && !window_veto && !tick_nohz_tick_stopped() &&
 	    deep_min_res && sleep_u32 > deep_min_res * 2 &&
 	    pred->quiet_ticks < LPM_HIST_LEN) {
 		*stop_tick = false;
@@ -677,6 +698,19 @@ static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 				next_tick_us, stop_tick);
 }
 
+static inline void lpm_note_short_wake(void)
+{
+	u64 now, prev;
+
+	if (!READ_ONCE(active_window_us))
+		return;
+	now = ktime_get_mono_fast_ns();
+	prev = (u64)atomic64_read(&lpm_last_short_ns);
+	/* Rate-limit writes to keep the shared line read-mostly in bursts. */
+	if (!prev || (s64)(now - prev) >= (s64)(500U * NSEC_PER_USEC))
+		atomic64_set(&lpm_last_short_ns, (s64)now);
+}
+
 static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 {
 	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
@@ -699,6 +733,12 @@ static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 		       cpu->levels[cpu->nlevels - 1].pwr.entry_latency +
 		       cpu->levels[cpu->nlevels - 1].pwr.exit_latency;
 	tick_thresh_us = (TICK_NSEC / NSEC_PER_USEC) * 3 / 4;
+
+	if (!cpu_isolated(dev->cpu) && !was_tick_veto &&
+	    measured_us < deep_min_res &&
+	    (measured_us < (deep_min_res >> 1) ||
+	     (expected_us && measured_us + 250 < expected_us)))
+		lpm_note_short_wake();
 
 	if (idx > 0) {
 		pred->quiet_ticks = 0;

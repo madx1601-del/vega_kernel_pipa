@@ -105,9 +105,13 @@ module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
 static unsigned int pred_long_thresh = 2;
 module_param_named(pred_long_thresh, pred_long_thresh, uint, 0664);
 
-static unsigned int active_window_us = 8000;
+static unsigned int active_window_us = 2000;
 module_param_named(active_window_us, active_window_us, uint, 0664);
 
+static bool burst_confirm = true;
+module_param_named(burst_confirm, burst_confirm, bool, 0664);
+
+static atomic64_t lpm_prev_short_ns = ATOMIC64_INIT(0);
 static atomic64_t lpm_last_short_ns = ATOMIC64_INIT(0);
 
 static unsigned int deep_min_sleep_us = 0;
@@ -700,14 +704,24 @@ static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 
 static inline void lpm_note_short_wake(void)
 {
-	u64 now, prev;
+	unsigned int win_us = READ_ONCE(active_window_us);
+	u64 now, prev, burst;
 
-	if (!READ_ONCE(active_window_us))
+	if (!win_us)
 		return;
 	now = ktime_get_mono_fast_ns();
-	prev = (u64)atomic64_read(&lpm_last_short_ns);
-	/* Rate-limit writes to keep the shared line read-mostly in bursts. */
-	if (!prev || (s64)(now - prev) >= (s64)(500U * NSEC_PER_USEC))
+	burst = (u64)atomic64_read(&lpm_last_short_ns);
+	/* Keep the shared line read-mostly while a burst window is fresh. */
+	if (burst && (s64)(now - burst) < (s64)(500U * NSEC_PER_USEC))
+		return;
+	if (!READ_ONCE(burst_confirm)) {
+		atomic64_set(&lpm_last_short_ns, (s64)now);
+		return;
+	}
+	prev = (u64)atomic64_read(&lpm_prev_short_ns);
+	atomic64_set(&lpm_prev_short_ns, (s64)now);
+	/* Require 2 short wakes within active_window_us (ignores lone Doze wakes). */
+	if (prev && (s64)(now - prev) < (s64)win_us * NSEC_PER_USEC)
 		atomic64_set(&lpm_last_short_ns, (s64)now);
 }
 

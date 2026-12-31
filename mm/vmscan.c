@@ -106,6 +106,9 @@ struct scan_control {
 	/* One of the zones is ready for compaction */
 	unsigned int compaction_ready:1;
 
+	/* Proactive userspace pageout (e.g. MADV_PAGEOUT): skip WS/PID shadow */
+	unsigned int proactive:1;
+
 	/* Allocation order */
 	s8 order;
 
@@ -1469,7 +1472,7 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 
 			count_vm_event(PGLAZYFREED);
 			count_memcg_page_event(page, PGLAZYFREED);
-		} else if (!mapping || !__remove_mapping(mapping, page, true))
+		} else if (!mapping || !__remove_mapping(mapping, page, !sc->proactive))
 			goto keep_locked;
 
 		unlock_page(page);
@@ -2231,6 +2234,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
 		.may_writepage = 1,
 		.may_unmap = 1,
 		.may_swap = 1,
+		.proactive = 1,
 	};
 
 	noreclaim_flag = memalloc_noreclaim_save();
@@ -3610,8 +3614,13 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc,
 		    sc->priority > DEF_PRIORITY - 4 &&
 		    get_nr_gens(lruvec, LRU_GEN_FILE) > MIN_NR_GENS)
 			break;
-		if (want_file && type == LRU_GEN_FILE && i + 1 < ANON_AND_FILE)
+		if (want_file && type == LRU_GEN_FILE && i + 1 < ANON_AND_FILE) {
 			this_cpu_inc(lru_gen_diag.fallback_to_anon);
+			if (sc->priority <= DEF_PRIORITY - 4)
+				this_cpu_inc(lru_gen_diag.fb_low_prio);
+			if (get_nr_gens(lruvec, LRU_GEN_FILE) <= MIN_NR_GENS)
+				this_cpu_inc(lru_gen_diag.fb_min_gen);
+		}
 		type = !type;
 		tier = -1;
 	}
@@ -4049,6 +4058,8 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.look_around_young += READ_ONCE(d->look_around_young);
 		sum.file_retry_inc += READ_ONCE(d->file_retry_inc);
 		sum.fallback_to_anon += READ_ONCE(d->fallback_to_anon);
+		sum.fb_low_prio += READ_ONCE(d->fb_low_prio);
+		sum.fb_min_gen += READ_ONCE(d->fb_min_gen);
 		for (type = 0; type < ANON_AND_FILE; type++) {
 			sum.putback_next[type] += READ_ONCE(d->putback_next[type]);
 			sum.putback_active[type] += READ_ONCE(d->putback_active[type]);
@@ -4071,7 +4082,7 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		"isolated anon=%lu file=%lu\n"
 		"protected anon=%lu file=%lu\n"
 		"pick_ctrl anon=%lu file=%lu pick_anon_lag=%lu\n"
-		"evict_fix file_retry_inc=%lu fallback_to_anon=%lu pb_next_a=%lu pb_next_f=%lu pb_act_a=%lu pb_act_f=%lu\n"
+		"evict_fix file_retry_inc=%lu fallback_to_anon=%lu fb_low_prio=%lu fb_min_gen=%lu pb_next_a=%lu pb_next_f=%lu pb_act_a=%lu pb_act_f=%lu\n"
 		"age_node calls=%lu walks=%lu memcgs=%lu inc_max_seq=%lu\n"
 		"walk calls=%lu mms=%lu young=%lu look_around_young=%lu mm_count=%ld\n"
 		"root_seq min_anon=%lu min_file=%lu max=%lu\n"
@@ -4086,6 +4097,7 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.pick_ctrl[LRU_GEN_ANON], sum.pick_ctrl[LRU_GEN_FILE],
 		sum.pick_anon_lag,
 		sum.file_retry_inc, sum.fallback_to_anon,
+		sum.fb_low_prio, sum.fb_min_gen,
 		sum.putback_next[LRU_GEN_ANON], sum.putback_next[LRU_GEN_FILE],
 		sum.putback_active[LRU_GEN_ANON], sum.putback_active[LRU_GEN_FILE],
 		sum.age_node_calls, sum.age_node_walks, sum.age_node_memcgs,

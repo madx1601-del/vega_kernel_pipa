@@ -77,8 +77,14 @@ module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
 static bool prediction = true;
 module_param_named(prediction, prediction, bool, 0664);
 
-static unsigned int pred_short_thresh = 2;
+static unsigned int pred_short_thresh = 1;
 module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
+
+static unsigned int pred_long_thresh = 4;
+module_param_named(pred_long_thresh, pred_long_thresh, uint, 0664);
+
+static unsigned int deep_min_sleep_us = 12000;
+module_param_named(deep_min_sleep_us, deep_min_sleep_us, uint, 0664);
 
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
@@ -212,6 +218,11 @@ static int cpu_power_select(struct cpuidle_device *dev,
 
 		calculate_next_wakeup(&next_wakeup_us, next_event_us,
 				      lvl_latency_us, sleep_u32);
+
+		if (i > 0 && next_wakeup_us <
+		    max_t(uint32_t, pwr_params->min_residency,
+			  READ_ONCE(deep_min_sleep_us)))
+			break;
 
 		if (i >= idx_restrict)
 			break;
@@ -640,8 +651,11 @@ static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 	pred->tick_veto = false;
 
 	if (long_sleep) {
-		if (measured_us >= deep_min_res * 2 ||
-		    ++pred->consec_long >= 2) {
+		unsigned int long_thresh = max_t(unsigned int,
+						 READ_ONCE(pred_long_thresh), 1U);
+
+		if ((u64)measured_us >= (u64)deep_min_res * long_thresh ||
+		    ++pred->consec_long >= long_thresh) {
 			pred->consec_short = 0;
 			pred->consec_long = 0;
 		}

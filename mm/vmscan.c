@@ -1805,10 +1805,11 @@ int isolate_lru_page(struct page *page)
 
 	if (TestClearPageLRU(page)) {
 		struct lruvec *lruvec;
-		int lru = page_lru(page);
+		int lru;
 
 		get_page(page);
 		lruvec = lock_page_lruvec_irq(page);
+		lru = page_lru(page);
 		del_page_from_lru_list(page, lruvec, lru);
 		unlock_page_lruvec_irq(lruvec);
 		ret = 0;
@@ -1856,6 +1857,8 @@ static int too_many_isolated(struct pglist_data *pgdat, int file,
 static noinline_for_stack void
 putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 {
+	struct lruvec *orig_lruvec = lruvec;
+	struct lruvec *locked = lruvec;
 	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	LIST_HEAD(pages_to_free);
@@ -1870,13 +1873,19 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 		VM_BUG_ON_PAGE(PageLRU(page), page);
 		list_del(&page->lru);
 		if (unlikely(!page_evictable(page))) {
-			spin_unlock_irq(&lruvec->lru_lock);
+			spin_unlock_irq(&locked->lru_lock);
 			putback_lru_page(page);
-			spin_lock_irq(&lruvec->lru_lock);
+			spin_lock_irq(&locked->lru_lock);
 			continue;
 		}
 
 		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		if (lruvec != locked) {
+			spin_unlock_irq(&locked->lru_lock);
+			locked = lruvec;
+			spin_lock_irq(&locked->lru_lock);
+		}
+		reclaim_stat = &lruvec->reclaim_stat;
 
 		SetPageLRU(page);
 		lru = page_lru(page);
@@ -1893,13 +1902,18 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 			del_page_from_lru_list(page, lruvec, lru);
 
 			if (unlikely(PageCompound(page))) {
-				spin_unlock_irq(&lruvec->lru_lock);
+				spin_unlock_irq(&locked->lru_lock);
 				mem_cgroup_uncharge(page);
 				(*get_compound_page_dtor(page))(page);
-				spin_lock_irq(&lruvec->lru_lock);
+				spin_lock_irq(&locked->lru_lock);
 			} else
 				list_add(&page->lru, &pages_to_free);
 		}
+	}
+
+	if (locked != orig_lruvec) {
+		spin_unlock_irq(&locked->lru_lock);
+		spin_lock_irq(&orig_lruvec->lru_lock);
 	}
 
 	/*

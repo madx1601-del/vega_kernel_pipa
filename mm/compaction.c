@@ -1001,6 +1001,9 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 				skip_updated = true;
 				if (test_and_set_skip(cc, page, low_pfn)) {
 					SetPageLRU(page);
+					unlock_page_lruvec_irqrestore(locked,
+								      flags);
+					locked = NULL;
 					put_page(page);
 					goto isolate_abort;
 				}
@@ -1013,6 +1016,8 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 			if (unlikely(PageCompound(page))) {
 				low_pfn += (1UL << compound_order(page)) - 1;
 				SetPageLRU(page);
+				unlock_page_lruvec_irqrestore(locked, flags);
+				locked = NULL;
 				put_page(page);
 				goto isolate_fail;
 			}
@@ -1023,6 +1028,8 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 		/* Try isolate the page */
 		if (__isolate_lru_page_prepare(page, isolate_mode) != 0) {
 			SetPageLRU(page);
+			unlock_page_lruvec_irqrestore(locked, flags);
+			locked = NULL;
 			put_page(page);
 			goto isolate_fail;
 		}
@@ -2622,9 +2629,9 @@ int sysctl_compact_memory;
  * Tunable for proactive compaction. It determines how
  * aggressively the kernel should compact memory in the
  * background. It takes values in the range [0, 100].
- * Conservative default of 15 yields [low=85, high=95].
+ * Default 0 disables background proactive compaction unless enabled explicitly.
  */
-int __read_mostly sysctl_compaction_proactiveness = 15;
+int __read_mostly sysctl_compaction_proactiveness = 0;
 
 /*
  * This is the entry point for compacting all nodes via

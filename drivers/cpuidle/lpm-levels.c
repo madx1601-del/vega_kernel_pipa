@@ -49,14 +49,34 @@
 static struct system_pm_ops *sys_pm_ops;
 struct lpm_cluster *lpm_root_node;
 
+#define LPM_HIST_LEN 8
+
 struct lpm_pred_data {
-	unsigned int c1_hits;
-	unsigned int c1_intercepts;
+	unsigned int hist_us[LPM_HIST_LEN];
+	unsigned int hist_idx;
 	unsigned int quiet_ticks;
 	unsigned int expected_us;
 	bool tick_veto;
 	bool hrtimer_armed;
 };
+
+static inline void lpm_pred_push(struct lpm_pred_data *pred, unsigned int us)
+{
+	pred->hist_us[pred->hist_idx & (LPM_HIST_LEN - 1)] = us;
+	pred->hist_idx++;
+}
+
+static inline unsigned int lpm_pred_short_count(const struct lpm_pred_data *pred,
+						unsigned int thresh_us)
+{
+	unsigned int i, cnt = 0;
+
+	for (i = 0; i < LPM_HIST_LEN; i++) {
+		if (pred->hist_us[i] < thresh_us)
+			cnt++;
+	}
+	return cnt;
+}
 
 static DEFINE_PER_CPU(struct lpm_cpu*, cpu_lpm);
 static DEFINE_PER_CPU(struct lpm_pred_data, lpm_pred);
@@ -79,10 +99,10 @@ module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
 static bool prediction = true;
 module_param_named(prediction, prediction, bool, 0664);
 
-static unsigned int pred_short_thresh = 1;
+static unsigned int pred_short_thresh = 4;
 module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
 
-static unsigned int pred_long_thresh = 1;
+static unsigned int pred_long_thresh = 2;
 module_param_named(pred_long_thresh, pred_long_thresh, uint, 0664);
 
 static unsigned int deep_min_sleep_us = 0;
@@ -215,14 +235,15 @@ static int cpu_power_select(struct cpuidle_device *dev,
 			break;
 
 		/*
-		 * TEO-style hit-vs-intercept gate: keep C0 WFI when recent
-		 * non-timer wakeups (IPI/futex/pipe/TCP/UFS) beat C1 hits.
+		 * TEO-style rolling wakeup history: keep C0 WFI when recent
+		 * measured sleeps shorter than deep_min_res dominate, without
+		 * letting a single long pause wipe IPC burst history.
 		 */
 		if (i > 0 && READ_ONCE(prediction) &&
 		    !cpu_isolated(dev->cpu) &&
-		    pred->c1_intercepts >= max_t(unsigned int,
-						 READ_ONCE(pred_short_thresh), 1U) &&
-		    pred->c1_intercepts > pred->c1_hits) {
+		    lpm_pred_short_count(pred, deep_min_res) >=
+			clamp_t(unsigned int, READ_ONCE(pred_short_thresh),
+				1U, LPM_HIST_LEN)) {
 			vetoed = true;
 			break;
 		}
@@ -254,13 +275,13 @@ static int cpu_power_select(struct cpuidle_device *dev,
 
 #ifdef CONFIG_NO_HZ_COMMON
 	/*
-	 * When vetoing C1 on a long timer sleep (> 2x min_residency), retain
-	 * at most 2 scheduler ticks to confirm quiescence and re-enter C1
-	 * without stalling short active/120Hz frame sleeps with tick storms.
+	 * When vetoing C1 on a long timer sleep (> 2x deep_min_res), retain
+	 * up to LPM_HIST_LEN ticks to drain the short-sleep history and
+	 * re-enter C1 promptly once the core goes quiet.
 	 */
 	if (vetoed && !tick_nohz_tick_stopped() &&
 	    deep_min_res && sleep_u32 > deep_min_res * 2 &&
-	    pred->quiet_ticks < 2) {
+	    pred->quiet_ticks < LPM_HIST_LEN) {
 		*stop_tick = false;
 		pred->tick_veto = true;
 	}
@@ -680,15 +701,19 @@ static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 	tick_thresh_us = (TICK_NSEC / NSEC_PER_USEC) * 3 / 4;
 
 	if (idx > 0) {
+		pred->quiet_ticks = 0;
 		if (measured_us >= deep_min_res) {
-			pred->c1_intercepts >>= 1;
-			pred->quiet_ticks = 0;
-			if (pred->c1_hits < 8U)
-				pred->c1_hits++;
+			lpm_pred_push(pred, measured_us);
 		} else {
-			pred->c1_hits = 0;
-			pred->quiet_ticks = 0;
-			pred->c1_intercepts = min(pred->c1_intercepts + 2U, 8U);
+			unsigned int push_cnt =
+				measured_us < (deep_min_res >> 1) ?
+				clamp_t(unsigned int,
+					READ_ONCE(pred_long_thresh),
+					1U, LPM_HIST_LEN) : 1U;
+			unsigned int j;
+
+			for (j = 0; j < push_cnt; j++)
+				lpm_pred_push(pred, measured_us);
 		}
 		return;
 	}
@@ -698,33 +723,17 @@ static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 				 (expected_us && measured_us + 300 >= expected_us);
 
 		if (timer_hit) {
-			pred->c1_intercepts >>= 1;
-			if (++pred->quiet_ticks >=
-			    max_t(unsigned int, READ_ONCE(pred_long_thresh), 1U) + 1U)
-				pred->c1_intercepts = 0;
+			pred->quiet_ticks++;
+			lpm_pred_push(pred, deep_min_res);
 		} else {
-			pred->c1_hits = 0;
 			pred->quiet_ticks = 0;
-			pred->c1_intercepts = min(pred->c1_intercepts + 1U, 8U);
+			lpm_pred_push(pred, measured_us);
 		}
 		return;
 	}
 
-	if (measured_us >= deep_min_res) {
-		pred->c1_intercepts = 0;
-		pred->quiet_ticks = 0;
-		if (pred->c1_hits < 8U)
-			pred->c1_hits++;
-	} else if (expected_us > deep_min_res &&
-		   measured_us + 250 < expected_us) {
-		pred->c1_hits = 0;
-		pred->quiet_ticks = 0;
-		pred->c1_intercepts = min(pred->c1_intercepts + 2U, 8U);
-	} else if (expected_us && measured_us + 250 < expected_us) {
-		pred->c1_hits = 0;
-		pred->quiet_ticks = 0;
-		pred->c1_intercepts = min(pred->c1_intercepts + 1U, 8U);
-	}
+	pred->quiet_ticks = 0;
+	lpm_pred_push(pred, measured_us);
 }
 
 static int lpm_cpuidle_enter(struct cpuidle_device *dev,
@@ -732,16 +741,30 @@ static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 {
 	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
 	struct lpm_pred_data *pred = this_cpu_ptr(&lpm_pred);
-	const struct cpumask *cpumask = get_cpu_mask(dev->cpu);
-	ktime_t start = ktime_get();
-	uint64_t start_time = ktime_to_ns(start), end_time;
+	const struct cpumask *cpumask;
+	ktime_t start;
+	uint64_t start_time, end_time;
 	bool success = false;
 	int ret;
 
-	if (!cpu) {
-		wfi();
+	/*
+	 * Fast path for C0 WFI (idx == 0): match Build #87 low-overhead entry
+	 * by skipping ktime_get() x2, cpu/cluster prepare/unprepare, and stats.
+	 * cpuidle core still updates dev->last_residency via local_clock().
+	 */
+	if (unlikely(!cpu || idx == 0)) {
+		if (!need_resched())
+			wfi();
+		if (unlikely(pred->hrtimer_armed)) {
+			hrtimer_try_to_cancel(this_cpu_ptr(&lpm_hrtimer));
+			pred->hrtimer_armed = false;
+		}
 		return idx;
 	}
+
+	cpumask = get_cpu_mask(dev->cpu);
+	start = ktime_get();
+	start_time = ktime_to_ns(start);
 
 	cpu_prepare(cpu, idx, true);
 	cluster_prepare(cpu->parent, cpumask, idx, true, start_time);

@@ -5875,6 +5875,10 @@ static void gro_normal_list(struct napi_struct *napi)
  */
 static void gro_normal_one(struct napi_struct *napi, struct sk_buff *skb)
 {
+	if (gro_normal_batch <= 1) {
+		netif_receive_skb_internal(skb);
+		return;
+	}
 	list_add_tail(&skb->list, &napi->rx_list);
 	if (++napi->rx_count >= gro_normal_batch)
 		gro_normal_list(napi);

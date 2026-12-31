@@ -471,7 +471,7 @@ static ssize_t idle_store(struct device *dev,
 		u64 age_sec;
 
 		if (IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME) && !kstrtoull(buf, 0, &age_sec))
-			cutoff_time = ktime_sub(ktime_get_boottime(),
+			cutoff_time = ktime_sub(ktime_get_coarse_boottime(),
 					ns_to_ktime(age_sec * NSEC_PER_SEC));
 		else
 			goto out;
@@ -1035,7 +1035,7 @@ static void zram_accessed(struct zram *zram, u32 index)
 {
 	zram_clear_flag(zram, index, ZRAM_IDLE);
 	zram_clear_flag(zram, index, ZRAM_PP_SLOT);
-	zram->table[index].ac_time = ktime_get_boottime();
+	zram->table[index].ac_time = ktime_get_coarse_boottime();
 }
 #else
 static void zram_accessed(struct zram *zram, u32 index)
@@ -1694,6 +1694,8 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 	if (!zram_test_flag(zram, index, ZRAM_WB)) {
 		/* Slot should be locked through out the function call */
 		ret = zram_read_from_zspool(zram, page, index);
+		if (likely(!ret))
+			zram_accessed(zram, index);
 		zram_slot_unlock(zram, index);
 	} else {
 		/*
@@ -1704,6 +1706,11 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 
 		ret = read_from_bdev(zram, page, zram_get_handle(zram, index),
 				     parent);
+		if (ret >= 0) {
+			zram_slot_lock(zram, index);
+			zram_accessed(zram, index);
+			zram_slot_unlock(zram, index);
+		}
 	}
 
 	/* Should NEVER happen. Return bio error if it does. */
@@ -1746,6 +1753,7 @@ static int write_same_filled_page(struct zram *zram, unsigned long fill,
 	zram_slot_lock(zram, index);
 	zram_set_flag(zram, index, ZRAM_SAME);
 	zram_set_handle(zram, index, fill);
+	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 
 	atomic64_inc(&zram->stats.same_pages);
@@ -1784,6 +1792,7 @@ static int write_incompressible_page(struct zram *zram, struct page *page,
 	zram_set_flag(zram, index, ZRAM_HUGE);
 	zram_set_handle(zram, index, handle);
 	zram_set_obj_size(zram, index, PAGE_SIZE);
+	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 
 	atomic64_add(PAGE_SIZE, &zram->stats.compr_data_size);
@@ -1852,6 +1861,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	zram_slot_lock(zram, index);
 	zram_set_handle(zram, index, handle);
 	zram_set_obj_size(zram, index, comp_len);
+	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 
 	/* Update stats */
@@ -2323,9 +2333,6 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 
 	generic_end_io_acct(q, op, &zram->disk->part0, start_time);
 
-	zram_slot_lock(zram, index);
-	zram_accessed(zram, index);
-	zram_slot_unlock(zram, index);
 	return 0;
 }
 

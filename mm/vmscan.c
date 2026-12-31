@@ -2598,6 +2598,7 @@ out:
 bool lru_gen_enabled_flag __read_mostly = IS_ENABLED(CONFIG_LRU_GEN_ENABLED);
 unsigned long lru_gen_caps = BIT(LRU_GEN_MM_WALK);
 static unsigned int lru_gen_min_ttl_ms __read_mostly;
+static int lru_gen_swappiness_override __read_mostly = -1;
 static DEFINE_MUTEX(lru_gen_state_mutex);
 static DEFINE_SPINLOCK(lru_gen_mm_lock);
 static LIST_HEAD(lru_gen_mm_list);
@@ -2669,9 +2670,14 @@ static struct lruvec __maybe_unused *get_lruvec(struct mem_cgroup *memcg, int ni
 static int mglru_get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	int override;
 
 	if (mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
 		return 0;
+
+	override = READ_ONCE(lru_gen_swappiness_override);
+	if (override >= 0)
+		return override;
 
 	return mem_cgroup_swappiness(memcg);
 }
@@ -3342,7 +3348,7 @@ void lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 	int nr_targets = 0;
 	pte_t *p;
 
-	if (!PageLRU(page) || PageUnevictable(page))
+	if (PageUnevictable(page))
 		return;
 	if (vma->vm_flags & (VM_LOCKED | VM_SPECIAL | VM_SEQ_READ | VM_RAND_READ))
 		return;
@@ -3365,16 +3371,16 @@ void lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 
 		if (a == addr)
 			continue;
-		pteval = *p;
+		pteval = READ_ONCE(*p);
 		if (!pte_present(pteval) || !pte_young(pteval))
+			continue;
+		target = vm_normal_page(vma, a, pteval);
+		if (!target || !PageLRU(target) || PageUnevictable(target))
 			continue;
 		if (!ptep_clear_young_notify(vma, a, p))
 			continue;
 
 		this_cpu_inc(lru_gen_diag.look_around_young);
-		target = vm_normal_page(vma, a, pteval);
-		if (!target || !PageLRU(target) || PageUnevictable(target))
-			continue;
 
 		targets[nr_targets++] = target;
 		if (nr_targets == LOOK_AROUND_BATCH) {
@@ -3618,8 +3624,25 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc,
 			this_cpu_inc(lru_gen_diag.fallback_to_anon);
 			if (sc->priority <= DEF_PRIORITY - 4)
 				this_cpu_inc(lru_gen_diag.fb_low_prio);
-			if (get_nr_gens(lruvec, LRU_GEN_FILE) <= MIN_NR_GENS)
+			if (get_nr_gens(lruvec, LRU_GEN_FILE) <= MIN_NR_GENS) {
 				this_cpu_inc(lru_gen_diag.fb_min_gen);
+			} else {
+				struct lru_gen_struct *lrugen = &lruvec->lrugen;
+				int gen = lru_gen_from_seq(lrugen->min_seq[LRU_GEN_FILE]);
+				int z;
+				bool nonempty = false;
+
+				for (z = 0; z < MAX_NR_ZONES; z++) {
+					if (!list_empty(&lrugen->lists[gen][LRU_GEN_FILE][z])) {
+						nonempty = true;
+						break;
+					}
+				}
+				if (nonempty)
+					this_cpu_inc(lru_gen_diag.file_skip_nonempty);
+				else
+					this_cpu_inc(lru_gen_diag.file_clamped_anon);
+			}
 		}
 		type = !type;
 		tier = -1;
@@ -4014,6 +4037,25 @@ static ssize_t lru_gen_min_ttl_store(struct kobject *kobj,
 	return len;
 }
 
+static ssize_t lru_gen_swappiness_override_show(struct kobject *kobj,
+						struct kobj_attribute *attr,
+						char *buf)
+{
+	return sprintf(buf, "%d\n", READ_ONCE(lru_gen_swappiness_override));
+}
+
+static ssize_t lru_gen_swappiness_override_store(struct kobject *kobj,
+						 struct kobj_attribute *attr,
+						 const char *buf, size_t len)
+{
+	int val;
+
+	if (kstrtoint(buf, 0, &val) || val < -1 || val > 200)
+		return -EINVAL;
+	WRITE_ONCE(lru_gen_swappiness_override, val);
+	return len;
+}
+
 DEFINE_PER_CPU(struct lru_gen_diag_pcpu, lru_gen_diag);
 
 static ssize_t lru_gen_diag_show(struct kobject *kobj,
@@ -4060,6 +4102,8 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.fallback_to_anon += READ_ONCE(d->fallback_to_anon);
 		sum.fb_low_prio += READ_ONCE(d->fb_low_prio);
 		sum.fb_min_gen += READ_ONCE(d->fb_min_gen);
+		sum.file_skip_nonempty += READ_ONCE(d->file_skip_nonempty);
+		sum.file_clamped_anon += READ_ONCE(d->file_clamped_anon);
 		for (type = 0; type < ANON_AND_FILE; type++) {
 			sum.putback_next[type] += READ_ONCE(d->putback_next[type]);
 			sum.putback_active[type] += READ_ONCE(d->putback_active[type]);
@@ -4082,7 +4126,7 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		"isolated anon=%lu file=%lu\n"
 		"protected anon=%lu file=%lu\n"
 		"pick_ctrl anon=%lu file=%lu pick_anon_lag=%lu\n"
-		"evict_fix file_retry_inc=%lu fallback_to_anon=%lu fb_low_prio=%lu fb_min_gen=%lu pb_next_a=%lu pb_next_f=%lu pb_act_a=%lu pb_act_f=%lu\n"
+		"evict_fix file_retry_inc=%lu fallback_to_anon=%lu fb_low_prio=%lu fb_min_gen=%lu file_skip_nonempty=%lu file_clamped_anon=%lu pb_next_a=%lu pb_next_f=%lu pb_act_a=%lu pb_act_f=%lu\n"
 		"age_node calls=%lu walks=%lu memcgs=%lu inc_max_seq=%lu\n"
 		"walk calls=%lu mms=%lu young=%lu look_around_young=%lu mm_count=%ld\n"
 		"root_seq min_anon=%lu min_file=%lu max=%lu\n"
@@ -4098,6 +4142,7 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.pick_anon_lag,
 		sum.file_retry_inc, sum.fallback_to_anon,
 		sum.fb_low_prio, sum.fb_min_gen,
+		sum.file_skip_nonempty, sum.file_clamped_anon,
 		sum.putback_next[LRU_GEN_ANON], sum.putback_next[LRU_GEN_FILE],
 		sum.putback_active[LRU_GEN_ANON], sum.putback_active[LRU_GEN_FILE],
 		sum.age_node_calls, sum.age_node_walks, sum.age_node_memcgs,
@@ -4117,12 +4162,16 @@ static struct kobj_attribute lru_gen_enabled_attr =
 	__ATTR(enabled, 0644, lru_gen_enabled_show, lru_gen_enabled_store);
 static struct kobj_attribute lru_gen_min_ttl_attr =
 	__ATTR(min_ttl_ms, 0644, lru_gen_min_ttl_show, lru_gen_min_ttl_store);
+static struct kobj_attribute lru_gen_swappiness_override_attr =
+	__ATTR(swappiness_override, 0600, lru_gen_swappiness_override_show,
+	       lru_gen_swappiness_override_store);
 static struct kobj_attribute lru_gen_diag_attr =
 	__ATTR(diag, 0444, lru_gen_diag_show, NULL);
 
 static struct attribute *lru_gen_attrs[] = {
 	&lru_gen_enabled_attr.attr,
 	&lru_gen_min_ttl_attr.attr,
+	&lru_gen_swappiness_override_attr.attr,
 	&lru_gen_diag_attr.attr,
 	NULL
 };

@@ -64,6 +64,8 @@ struct lru_gen_diag_pcpu {
 	unsigned long fallback_to_anon;
 	unsigned long fb_low_prio;
 	unsigned long fb_min_gen;
+	unsigned long file_skip_nonempty;
+	unsigned long file_clamped_anon;
 	unsigned long putback_next[ANON_AND_FILE];
 	unsigned long putback_active[ANON_AND_FILE];
 };

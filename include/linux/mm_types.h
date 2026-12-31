@@ -422,6 +422,7 @@ struct mm_struct {
 #ifdef CONFIG_LRU_GEN
 		struct list_head lru_gen_list;
 		unsigned long lru_gen_seq;
+		unsigned long lru_gen_gseq;
 		unsigned short lru_gen_memcg;
 #endif
 

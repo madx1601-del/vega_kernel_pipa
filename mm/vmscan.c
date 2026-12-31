@@ -2604,6 +2604,7 @@ void lru_gen_init_mm(struct mm_struct *mm)
 {
 	INIT_LIST_HEAD(&mm->lru_gen_list);
 	mm->lru_gen_seq = 0;
+	mm->lru_gen_gseq = 0;
 	mm->lru_gen_memcg = 0;
 }
 
@@ -2706,24 +2707,12 @@ static void read_ctrl_pos(struct lruvec *lruvec, int type, int tier, int gain,
 	pos->gain = gain;
 }
 
-static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
+static void fold_clear_ctrl_bucket(struct lruvec *lruvec, int type, int hist)
 {
-	int hist, tier;
+	int tier;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	unsigned long seq;
 
 	lockdep_assert_held(&lruvec->lru_lock);
-
-	/*
-	 * With NR_HIST_GENS == MAX_NR_GENS, buckets are matched 1-to-1 by
-	 * evicted_seq and summed in read_ctrl_pos(). Fold into avg_* only
-	 * right before clearing the oldest bucket in inc_max_seq().
-	 */
-	if (NR_HIST_GENS > 1 && carryover)
-		return;
-
-	seq = carryover ? lrugen->min_seq[type] : lrugen->max_seq + 1;
-	hist = lru_hist_from_seq(seq);
 
 	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
 		unsigned long sum;
@@ -2743,6 +2732,30 @@ static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
 		if (tier)
 			WRITE_ONCE(lrugen->protected[hist][type][tier - 1], 0);
 	}
+}
+
+static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
+{
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+
+	lockdep_assert_held(&lruvec->lru_lock);
+
+	/*
+	 * With NR_HIST_GENS == MAX_NR_GENS, fold and clear the bucket that
+	 * just exited lru_gen_refault()'s [min_seq - NR_HIST_GENS + 1, min_seq]
+	 * window when min_seq advances (NOT in inc_max_seq(), where nr_gens == 2
+	 * would wipe min_seq - 2 prematurely).
+	 */
+	if (NR_HIST_GENS > 1) {
+		if (carryover)
+			fold_clear_ctrl_bucket(lruvec, type,
+				lru_hist_from_seq(lrugen->min_seq[type] + 1));
+		return;
+	}
+
+	fold_clear_ctrl_bucket(lruvec, type,
+		lru_hist_from_seq(carryover ? lrugen->min_seq[type] :
+					      lrugen->max_seq + 1));
 }
 
 static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
@@ -2810,9 +2823,18 @@ next:
 	}
 
 	for (type = !can_swap; type < ANON_AND_FILE; type++) {
+		unsigned long s;
+
 		if (min_seq[type] == lrugen->min_seq[type])
 			continue;
-		reset_ctrl_pos(lruvec, type, true);
+		if (NR_HIST_GENS > 1) {
+			for (s = lrugen->min_seq[type] + 1;
+			     s <= min_seq[type]; s++)
+				fold_clear_ctrl_bucket(lruvec, type,
+						       lru_hist_from_seq(s));
+		} else {
+			reset_ctrl_pos(lruvec, type, true);
+		}
 		WRITE_ONCE(lrugen->min_seq[type], min_seq[type]);
 		success = true;
 	}
@@ -3242,8 +3264,9 @@ static void lru_gen_walk_mm_list(struct pglist_data *pgdat,
 		mm = list_first_entry(&lru_gen_mm_list, struct mm_struct,
 				      lru_gen_list);
 		list_move_tail(&mm->lru_gen_list, &lru_gen_mm_list);
-		if (mm->lru_gen_seq == max_seq &&
-		    mm->lru_gen_memcg == memcg_id) {
+		if (lruvec ? (mm->lru_gen_seq == max_seq &&
+			      mm->lru_gen_memcg == memcg_id) :
+			     (mm->lru_gen_gseq == max_seq)) {
 			spin_unlock(&lru_gen_mm_lock);
 			continue;
 		}
@@ -3282,8 +3305,12 @@ static void lru_gen_walk_mm_list(struct pglist_data *pgdat,
 
 		if (mark_walked) {
 			spin_lock(&lru_gen_mm_lock);
-			mm->lru_gen_seq = max_seq;
-			mm->lru_gen_memcg = memcg_id;
+			if (lruvec) {
+				mm->lru_gen_seq = max_seq;
+				mm->lru_gen_memcg = memcg_id;
+			} else {
+				mm->lru_gen_gseq = max_seq;
+			}
 			spin_unlock(&lru_gen_mm_lock);
 		}
 		mmput_async(mm);

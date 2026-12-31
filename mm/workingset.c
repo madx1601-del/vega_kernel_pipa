@@ -270,8 +270,8 @@ static void lru_gen_refault(struct page *page, void *shadow)
 	lrugen = &lruvec->lrugen;
 
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	if ((token >> LRU_REFS_WIDTH) !=
-	    (min_seq & (EVICTION_MASK >> LRU_REFS_WIDTH)))
+	if (((min_seq - (token >> LRU_REFS_WIDTH)) &
+	     (EVICTION_MASK >> LRU_REFS_WIDTH)) >= NR_HIST_GENS)
 		goto unlock;
 
 	hist = lru_hist_from_seq(min_seq);

@@ -270,11 +270,7 @@ enum {
 #define MIN_LRU_BATCH		BITS_PER_LONG
 #define MAX_LRU_BATCH		(MIN_LRU_BATCH * 64)
 
-#ifdef CONFIG_LRU_GEN_STATS
 #define NR_HIST_GENS		MAX_NR_GENS
-#else
-#define NR_HIST_GENS		1U
-#endif
 
 enum {
 	LRU_GEN_CORE,

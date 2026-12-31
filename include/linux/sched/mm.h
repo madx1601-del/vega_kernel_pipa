@@ -111,6 +111,15 @@ static inline bool mmget_not_zero(struct mm_struct *mm)
 
 /* mmput gets rid of the mappings and all user-space */
 extern void mmput(struct mm_struct *);
+#ifdef CONFIG_LRU_GEN
+void lru_gen_init_mm(struct mm_struct *mm);
+void lru_gen_add_mm(struct mm_struct *mm);
+void lru_gen_del_mm(struct mm_struct *mm);
+#else
+static inline void lru_gen_init_mm(struct mm_struct *mm) {}
+static inline void lru_gen_add_mm(struct mm_struct *mm) {}
+static inline void lru_gen_del_mm(struct mm_struct *mm) {}
+#endif
 #ifdef CONFIG_MMU
 /* same as above but performs the slow path from the async context. Can
  * be called from the atomic context as well

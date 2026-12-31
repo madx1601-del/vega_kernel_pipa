@@ -419,6 +419,11 @@ struct mm_struct {
 					  * init_mm.mmlist, and are protected
 					  * by mmlist_lock
 					  */
+#ifdef CONFIG_LRU_GEN
+		struct list_head lru_gen_list;
+		unsigned long lru_gen_seq;
+		unsigned short lru_gen_memcg;
+#endif
 
 
 		unsigned long hiwater_rss; /* High-watermark of RSS usage */

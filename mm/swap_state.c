@@ -122,6 +122,45 @@ void *get_shadow_from_swap_cache(swp_entry_t entry)
 }
 
 /*
+ * Remove workingset shadow entries from swapper_spaces across [begin, end].
+ * Safe to call with swap_info_struct->lock held because swap_state never nests
+ * si->lock inside address_space->i_pages.xa_lock.
+ */
+void clear_shadow_from_swap_cache(int type, unsigned long begin,
+				  unsigned long end)
+{
+	unsigned long curr = begin;
+	void *old;
+
+	if (begin > end || !swapper_spaces[type])
+		return;
+
+	for (;;) {
+		unsigned long flags;
+		swp_entry_t entry = swp_entry(type, curr);
+		struct address_space *address_space = swap_address_space(entry);
+		unsigned long next_space =
+			round_up(curr + 1, SWAP_ADDRESS_SPACE_PAGES);
+		unsigned long chunk_end = min(end, next_space - 1);
+		XA_STATE(xas, &address_space->i_pages, curr);
+
+		xas_set_update(&xas, workingset_update_node);
+		xa_lock_irqsave(&address_space->i_pages, flags);
+		xas_for_each(&xas, old, chunk_end) {
+			if (!xa_is_value(old))
+				continue;
+			xas_store(&xas, NULL);
+			address_space->nrexceptional--;
+		}
+		xa_unlock_irqrestore(&address_space->i_pages, flags);
+
+		if (chunk_end >= end)
+			break;
+		curr = next_space;
+	}
+}
+
+/*
  * add_to_swap_cache resembles add_to_page_cache_locked on swapper_space,
  * but sets SwapCache flag and private instead of mapping and index.
  */

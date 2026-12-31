@@ -3530,7 +3530,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	count_memcg_events(memcg, item, isolated);
 	count_memcg_events(memcg, PGREFILL, sorted);
 
-	return isolated || !remaining ? scanned : 0;
+	return isolated || sorted || !remaining ? scanned : 0;
 }
 
 static int get_tier_idx(struct lruvec *lruvec, int type)
@@ -3572,6 +3572,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc,
 			 struct list_head *list, int nr_isolated[ANON_AND_FILE])
 {
 	int i, type, scanned = 0, tier = -1;
+	bool want_file = false;
 	DEFINE_MIN_SEQ(lruvec);
 
 	if (!swappiness || swappiness == 1)
@@ -3586,18 +3587,111 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc,
 		this_cpu_inc(lru_gen_diag.pick_ctrl[type]);
 	}
 
+	want_file = (type == LRU_GEN_FILE);
+
 	for (i = !swappiness; i < ANON_AND_FILE; i++) {
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 		scanned = scan_pages(lruvec, sc, type, tier, list, nr_isolated);
 		if (scanned)
 			break;
+		if (type == LRU_GEN_FILE && try_to_inc_min_seq(lruvec, swappiness)) {
+			this_cpu_inc(lru_gen_diag.file_retry_inc);
+			tier = get_tier_idx(lruvec, type);
+			scanned = scan_pages(lruvec, sc, type, tier, list, nr_isolated);
+			if (scanned)
+				break;
+		}
+		/*
+		 * Avoid silently swapping ANON when the controller chose FILE
+		 * and FILE still has older gens available at normal priority.
+		 */
+		if (want_file && type == LRU_GEN_FILE &&
+		    sc->priority > DEF_PRIORITY - 4 &&
+		    get_nr_gens(lruvec, LRU_GEN_FILE) > MIN_NR_GENS)
+			break;
+		if (want_file && type == LRU_GEN_FILE && i + 1 < ANON_AND_FILE)
+			this_cpu_inc(lru_gen_diag.fallback_to_anon);
 		type = !type;
 		tier = -1;
 	}
 
 	*type_scanned = type;
 	return scanned;
+}
+
+static void lru_gen_putback_pages(struct lruvec *orig_lruvec,
+				  struct list_head *page_list)
+{
+	struct pglist_data *pgdat = lruvec_pgdat(orig_lruvec);
+	struct lruvec *locked = orig_lruvec;
+	LIST_HEAD(pages_to_free);
+
+	while (!list_empty(page_list)) {
+		struct page *page = lru_to_page(page_list);
+		struct lruvec *lruvec;
+		struct lru_gen_struct *lrugen;
+		unsigned long seq, flags;
+		int gen, type, zone;
+
+		VM_BUG_ON_PAGE(PageLRU(page), page);
+		list_del(&page->lru);
+		if (unlikely(!page_evictable(page))) {
+			spin_unlock_irq(&locked->lru_lock);
+			putback_lru_page(page);
+			spin_lock_irq(&locked->lru_lock);
+			continue;
+		}
+
+		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		if (lruvec != locked) {
+			spin_unlock_irq(&locked->lru_lock);
+			locked = lruvec;
+			spin_lock_irq(&locked->lru_lock);
+		}
+		lrugen = &lruvec->lrugen;
+		type = page_is_file_cache(page);
+		zone = page_zonenum(page);
+
+		SetPageLRU(page);
+		if (PageActive(page)) {
+			seq = lrugen->max_seq;
+			this_cpu_inc(lru_gen_diag.putback_active[type]);
+		} else {
+			/*
+			 * Advance un-reclaimed pages (e.g. PAGEREF_KEEP,
+			 * dirty, trylock fail) to min_seq + 1 instead of
+			 * putting them back at min_seq to spin repeatedly.
+			 */
+			seq = lrugen->min_seq[type] + 1;
+			this_cpu_inc(lru_gen_diag.putback_next[type]);
+		}
+		gen = lru_gen_from_seq(seq);
+		flags = (gen + 1UL) << LRU_GEN_PGOFF;
+		set_mask_bits(&page->flags, LRU_GEN_MASK | BIT(PG_active), flags);
+		lru_gen_update_size(lruvec, page, -1, gen);
+		list_add_tail(&page->lru, &lrugen->lists[gen][type][zone]);
+
+		if (put_page_testzero(page)) {
+			__ClearPageLRU(page);
+			__ClearPageActive(page);
+			del_page_from_lru_list(page, lruvec, page_lru(page));
+			if (unlikely(PageCompound(page))) {
+				spin_unlock_irq(&locked->lru_lock);
+				mem_cgroup_uncharge(page);
+				(*get_compound_page_dtor(page))(page);
+				spin_lock_irq(&locked->lru_lock);
+			} else {
+				list_add(&page->lru, &pages_to_free);
+			}
+		}
+	}
+
+	if (locked != orig_lruvec) {
+		spin_unlock_irq(&locked->lru_lock);
+		spin_lock_irq(&orig_lruvec->lru_lock);
+	}
+	list_splice(&pages_to_free, page_list);
 }
 
 static int evict_pages(struct lruvec *lruvec, struct scan_control *sc,
@@ -3655,7 +3749,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc,
 	}
 
 	spin_lock_irq(&lruvec->lru_lock);
-	putback_inactive_pages(lruvec, &list);
+	lru_gen_putback_pages(lruvec, &list);
 
 	if (nr_isolated[LRU_GEN_ANON])
 		__mod_node_page_state(pgdat, NR_ISOLATED_ANON,
@@ -3953,6 +4047,12 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.walk_mms += READ_ONCE(d->walk_mms);
 		sum.walk_young += READ_ONCE(d->walk_young);
 		sum.look_around_young += READ_ONCE(d->look_around_young);
+		sum.file_retry_inc += READ_ONCE(d->file_retry_inc);
+		sum.fallback_to_anon += READ_ONCE(d->fallback_to_anon);
+		for (type = 0; type < ANON_AND_FILE; type++) {
+			sum.putback_next[type] += READ_ONCE(d->putback_next[type]);
+			sum.putback_active[type] += READ_ONCE(d->putback_active[type]);
+		}
 	}
 
 	for (gen = 0; gen < MAX_NR_GENS; gen++) {
@@ -3971,6 +4071,7 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		"isolated anon=%lu file=%lu\n"
 		"protected anon=%lu file=%lu\n"
 		"pick_ctrl anon=%lu file=%lu pick_anon_lag=%lu\n"
+		"evict_fix file_retry_inc=%lu fallback_to_anon=%lu pb_next_a=%lu pb_next_f=%lu pb_act_a=%lu pb_act_f=%lu\n"
 		"age_node calls=%lu walks=%lu memcgs=%lu inc_max_seq=%lu\n"
 		"walk calls=%lu mms=%lu young=%lu look_around_young=%lu mm_count=%ld\n"
 		"root_seq min_anon=%lu min_file=%lu max=%lu\n"
@@ -3984,6 +4085,9 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.protected_cnt[LRU_GEN_ANON], sum.protected_cnt[LRU_GEN_FILE],
 		sum.pick_ctrl[LRU_GEN_ANON], sum.pick_ctrl[LRU_GEN_FILE],
 		sum.pick_anon_lag,
+		sum.file_retry_inc, sum.fallback_to_anon,
+		sum.putback_next[LRU_GEN_ANON], sum.putback_next[LRU_GEN_FILE],
+		sum.putback_active[LRU_GEN_ANON], sum.putback_active[LRU_GEN_FILE],
 		sum.age_node_calls, sum.age_node_walks, sum.age_node_memcgs,
 		sum.inc_max_seq_cnt,
 		sum.walk_calls, sum.walk_mms, sum.walk_young,

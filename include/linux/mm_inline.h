@@ -60,6 +60,10 @@ struct lru_gen_diag_pcpu {
 	unsigned long walk_mms;
 	unsigned long walk_young;
 	unsigned long look_around_young;
+	unsigned long file_retry_inc;
+	unsigned long fallback_to_anon;
+	unsigned long putback_next[ANON_AND_FILE];
+	unsigned long putback_active[ANON_AND_FILE];
 };
 
 DECLARE_PER_CPU(struct lru_gen_diag_pcpu, lru_gen_diag);

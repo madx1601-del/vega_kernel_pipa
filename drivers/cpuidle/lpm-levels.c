@@ -79,7 +79,7 @@ module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
 static bool prediction = true;
 module_param_named(prediction, prediction, bool, 0664);
 
-static unsigned int pred_short_thresh = 2;
+static unsigned int pred_short_thresh = 1;
 module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
 
 static unsigned int pred_long_thresh = 1;
@@ -194,7 +194,9 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	sleep_u32 = (uint32_t)min_t(s64, sleep_us, UINT_MAX);
 	next_wakeup_us = sleep_u32;
 	if (cpu->nlevels > 1)
-		deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency;
+		deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency +
+			       cpu->levels[cpu->nlevels - 1].pwr.entry_latency +
+			       cpu->levels[cpu->nlevels - 1].pwr.exit_latency;
 
 	idx_restrict = cpu->nlevels + 1;
 	next_event_us = (uint32_t)min_t(s64,
@@ -226,7 +228,9 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		}
 
 		calculate_next_wakeup(&next_wakeup_us, next_event_us,
-				      lvl_latency_us, sleep_u32);
+				      i > 0 ? pwr_params->entry_latency + lvl_latency_us :
+					      lvl_latency_us,
+				      sleep_u32);
 
 		if (i > 0 && next_wakeup_us <
 		    max_t(uint32_t, pwr_params->min_residency,
@@ -670,7 +674,9 @@ static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 	    READ_ONCE(sleep_disabled))
 		return;
 
-	deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency;
+	deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency +
+		       cpu->levels[cpu->nlevels - 1].pwr.entry_latency +
+		       cpu->levels[cpu->nlevels - 1].pwr.exit_latency;
 	tick_thresh_us = (TICK_NSEC / NSEC_PER_USEC) * 3 / 4;
 
 	if (idx > 0) {

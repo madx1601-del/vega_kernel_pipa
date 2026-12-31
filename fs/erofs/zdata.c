@@ -156,6 +156,8 @@ static struct kthread_worker *erofs_init_percpu_worker(int cpu)
 	if (IS_ERR(worker))
 		return worker;
 	sched_setscheduler_nocheck(worker->task, policy, &param);
+	if (!IS_ENABLED(CONFIG_EROFS_FS_PCPU_KTHREAD_HIPRI))
+		set_user_nice(worker->task, -10);
 	return worker;
 }
 
@@ -946,7 +948,7 @@ static void z_erofs_decompress_kickoff(struct z_erofs_decompressqueue *io,
 		rcu_read_lock();
 		worker = rcu_dereference(
 				z_erofs_pcpu_workers[raw_smp_processor_id()]);
-		if (!worker) {
+		if (!worker || READ_ONCE(worker->current_work) != NULL) {
 			INIT_WORK(&io->u.work, z_erofs_decompressqueue_work);
 			queue_work(z_erofs_workqueue, &io->u.work);
 		} else {

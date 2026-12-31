@@ -3918,10 +3918,19 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 {
 	struct lru_gen_diag_pcpu sum = { { 0 } };
 	struct pglist_data *pgdat = NODE_DATA(0);
-	struct lruvec *root = mem_cgroup_lruvec(pgdat, NULL);
-	struct lru_gen_struct *lrugen = &root->lrugen;
+	struct mem_cgroup *root_memcg = NULL;
+	struct lruvec *root;
+	struct lru_gen_struct *lrugen;
 	unsigned long nr_root[MAX_NR_GENS][ANON_AND_FILE] = { { 0 } };
 	int cpu, gen, type, zone;
+
+#ifdef CONFIG_MEMCG
+	root_memcg = root_mem_cgroup;
+	if (!mem_cgroup_disabled() && !root_memcg)
+		return 0;
+#endif
+	root = mem_cgroup_lruvec(pgdat, root_memcg);
+	lrugen = &root->lrugen;
 
 	for_each_possible_cpu(cpu) {
 		struct lru_gen_diag_pcpu *d = per_cpu_ptr(&lru_gen_diag, cpu);

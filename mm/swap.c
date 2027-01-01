@@ -578,12 +578,36 @@ static void lru_deactivate_file_fn(struct page *page, struct lruvec *lruvec,
 	update_page_reclaim_stat(lruvec, file, 0);
 }
 
+#ifdef CONFIG_LRU_GEN
+static bool lru_gen_clear_refs(struct lruvec *lruvec, struct page *page)
+{
+	int gen = page_lru_gen(page);
+	int type = page_is_file_cache(page);
+
+	if (gen < 0)
+		return true;
+
+	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
+
+	/* whether can do without shuffling under the LRU lock */
+	return gen == lru_gen_from_seq(READ_ONCE(lruvec->lrugen.min_seq[type]));
+}
+#else
+static bool lru_gen_clear_refs(struct lruvec *lruvec, struct page *page)
+{
+	return false;
+}
+#endif
+
 static void lru_deactivate_fn(struct page *page, struct lruvec *lruvec,
 			    void *arg)
 {
 	if (!PageUnevictable(page) && (PageActive(page) || lru_gen_enabled())) {
 		int file = page_is_file_cache(page);
 		int lru = page_lru_base_type(page);
+
+		if (lru_gen_enabled() && lru_gen_clear_refs(lruvec, page))
+			return;
 
 		del_page_from_lru_list(page, lruvec, lru + LRU_ACTIVE);
 		ClearPageActive(page);

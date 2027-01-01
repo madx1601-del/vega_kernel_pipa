@@ -2746,20 +2746,19 @@ static void read_ctrl_pos(struct lruvec *lruvec, int type, int tier, int gain,
 			  struct ctrl_pos *pos)
 {
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	int h, i;
+	int hist = lru_hist_from_seq(lrugen->min_seq[type]);
+	int i;
 
 	pos->gain = gain;
 	pos->refaulted = 0;
 	pos->total = 0;
 
 	for (i = tier % MAX_NR_TIERS; i <= min_t(int, tier, MAX_NR_TIERS - 1); i++) {
-		pos->refaulted += lrugen->avg_refaulted[type][i];
-		pos->total += lrugen->avg_total[type][i];
-		for (h = 0; h < NR_HIST_GENS; h++) {
-			pos->refaulted += atomic_long_read(&lrugen->refaulted[h][type][i]);
-			pos->total += lrugen->protected[h][type][i] +
-				      atomic_long_read(&lrugen->evicted[h][type][i]);
-		}
+		pos->refaulted += lrugen->avg_refaulted[type][i] +
+				  atomic_long_read(&lrugen->refaulted[hist][type][i]);
+		pos->total += lrugen->avg_total[type][i] +
+			      lrugen->protected[hist][type][i] +
+			      atomic_long_read(&lrugen->evicted[hist][type][i]);
 	}
 }
 
@@ -2795,21 +2794,19 @@ static void reset_ctrl_pos(struct lruvec *lruvec, int type, bool carryover)
 	lockdep_assert_held(&lruvec->lru_lock);
 
 	/*
+	 * With NR_HIST_GENS == 1 (default when !CONFIG_LRU_GEN_STATS), match
+	 * upstream v6.14: fold and clear bucket 0 only on carryover when
+	 * min_seq advances (NOT in inc_max_seq()).
 	 * With NR_HIST_GENS == MAX_NR_GENS, fold and clear the bucket that
-	 * just exited lru_gen_refault()'s [min_seq - NR_HIST_GENS + 1, min_seq]
-	 * window when min_seq advances (NOT in inc_max_seq(), where nr_gens == 2
-	 * would wipe min_seq - 2 prematurely).
+	 * just exited lru_gen_refault()'s [min_seq - MAX_NR_GENS + 1, min_seq]
+	 * window when min_seq advances (same modular index as min_seq + 1).
 	 */
-	if (NR_HIST_GENS > 1) {
-		if (carryover)
-			fold_clear_ctrl_bucket(lruvec, type,
-				lru_hist_from_seq(lrugen->min_seq[type] + 1));
+	if (!carryover)
 		return;
-	}
 
 	fold_clear_ctrl_bucket(lruvec, type,
-		lru_hist_from_seq(carryover ? lrugen->min_seq[type] :
-					      lrugen->max_seq + 1));
+		lru_hist_from_seq(NR_HIST_GENS > 1 ? lrugen->min_seq[type] + 1 :
+						     lrugen->min_seq[type]));
 }
 
 static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
@@ -2892,6 +2889,7 @@ static bool try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
 {
 	int gen, type, zone;
 	bool success = false;
+	bool seq_inc_flag = false;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	DEFINE_MIN_SEQ(lruvec);
 
@@ -2906,10 +2904,19 @@ static bool try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
 					goto next;
 			}
 			min_seq[type]++;
+			seq_inc_flag = true;
 		}
 next:
 		;
 	}
+
+	/*
+	 * If min_seq[type] of both anonymous and file is not increased,
+	 * return false directly to avoid unnecessary checking overhead
+	 * (upstream v6.17 526660b950a4).
+	 */
+	if (!seq_inc_flag)
+		return success;
 
 	/* allow min_seq[] to decouple (upstream v6.14 rework aging feedback) */
 	if (swappiness && swappiness <= 200) {
@@ -2922,18 +2929,20 @@ next:
 	}
 
 	for_each_evictable_type(type, swappiness) {
-		unsigned long s;
-
 		if (min_seq[type] <= lrugen->min_seq[type])
 			continue;
-		if (NR_HIST_GENS > 1) {
+#if NR_HIST_GENS > 1
+		{
+			unsigned long s;
+
 			for (s = lrugen->min_seq[type] + 1;
 			     s <= min_seq[type]; s++)
 				fold_clear_ctrl_bucket(lruvec, type,
 						       lru_hist_from_seq(s));
-		} else {
-			reset_ctrl_pos(lruvec, type, true);
 		}
+#else
+		reset_ctrl_pos(lruvec, type, true);
+#endif
 		WRITE_ONCE(lrugen->min_seq[type], min_seq[type]);
 		success = true;
 	}

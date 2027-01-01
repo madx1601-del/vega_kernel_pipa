@@ -29,6 +29,7 @@
 #include <linux/cpuhotplug.h>
 #include <linux/regulator/machine.h>
 #include <linux/sched/clock.h>
+#include <linux/arch_topology.h>
 #include <soc/qcom/pm.h>
 #include <soc/qcom/event_timer.h>
 #include <soc/qcom/lpm_levels.h>
@@ -57,8 +58,12 @@ struct lpm_pred_data {
 	unsigned int quiet_ticks;
 	unsigned int expected_us;
 	bool tick_veto;
-	bool hrtimer_armed;
 };
+
+static inline int lpm_cluster_idx(int cpu)
+{
+	return topology_get_cpu_scale(cpu) >= 768 ? 1 : 0;
+}
 
 static inline void lpm_pred_push(struct lpm_pred_data *pred, unsigned int us)
 {
@@ -81,7 +86,6 @@ static inline unsigned int lpm_pred_short_count(const struct lpm_pred_data *pred
 static DEFINE_PER_CPU(struct lpm_cpu*, cpu_lpm);
 static DEFINE_PER_CPU(struct lpm_pred_data, lpm_pred);
 static bool suspend_in_progress;
-static DEFINE_PER_CPU(struct hrtimer, lpm_hrtimer);
 
 static void cluster_unprepare(struct lpm_cluster *cluster,
 		const struct cpumask *cpu, int child_idx, bool from_idle,
@@ -114,20 +118,19 @@ module_param_named(burst_confirm, burst_confirm, bool, 0664);
 static unsigned int deep_min_sleep_us __read_mostly = 6000;
 module_param_named(deep_min_sleep_us, deep_min_sleep_us, uint, 0664);
 
+static unsigned int big_min_sleep_us __read_mostly = 10000;
+module_param_named(big_min_sleep_us, big_min_sleep_us, uint, 0664);
+
 /*
- * Keep prev_short_ns and last_short_ns together on a dedicated SMP cache line
- * (away from read-mostly module_params) since lpm_note_short_wake() updates
- * both together.
+ * One cache-line-aligned burst state per cluster (0 = Little, 1 = Big/Prime)
+ * so wakes inside one cluster never bounce the other cluster's cache line.
  */
 struct lpm_burst_state {
-	atomic64_t prev_short_ns;
-	atomic64_t last_short_ns;
+	u64 prev_short_ns;
+	u64 last_short_ns;
 } ____cacheline_aligned_in_smp;
 
-static struct lpm_burst_state lpm_burst __cacheline_aligned_in_smp = {
-	.prev_short_ns = ATOMIC64_INIT(0),
-	.last_short_ns = ATOMIC64_INIT(0),
-};
+static struct lpm_burst_state lpm_burst[2] __cacheline_aligned_in_smp;
 
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
@@ -167,22 +170,6 @@ static int lpm_starting_cpu(unsigned int cpu)
 	return 0;
 }
 
-static enum hrtimer_restart lpm_hrtimer_cb(struct hrtimer *h)
-{
-	return HRTIMER_NORESTART;
-}
-
-static void msm_pm_set_timer(uint32_t modified_time_us)
-{
-	struct hrtimer *t = this_cpu_ptr(&lpm_hrtimer);
-	u64 modified_time_ns = (u64)modified_time_us * NSEC_PER_USEC;
-	ktime_t modified_ktime = ns_to_ktime(modified_time_ns);
-
-	t->function = lpm_hrtimer_cb;
-	hrtimer_start(t, modified_ktime, HRTIMER_MODE_REL_PINNED);
-	this_cpu_ptr(&lpm_pred)->hrtimer_armed = true;
-}
-
 static inline bool lpm_disallowed(s64 sleep_us, int cpu, struct lpm_cpu *pm_cpu)
 {
 	if (!cpu_isolated(cpu) && READ_ONCE(sleep_disabled))
@@ -213,9 +200,10 @@ static int cpu_power_select(struct cpuidle_device *dev,
 {
 	struct lpm_pred_data *pred = this_cpu_ptr(&lpm_pred);
 	int best_level = 0;
-	uint32_t latency_us = pm_qos_request_for_cpu(PM_QOS_CPU_DMA_LATENCY,
-							dev->cpu);
-	uint32_t modified_time_us = 0;
+	int cidx = lpm_cluster_idx(dev->cpu);
+	uint32_t cluster_min_sleep = READ_ONCE(cidx ? big_min_sleep_us :
+						      deep_min_sleep_us);
+	uint32_t latency_us = 0;
 	uint32_t next_event_us = 0;
 	uint32_t sleep_u32;
 	uint32_t deep_min_res = 0;
@@ -224,22 +212,71 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	uint32_t next_wakeup_us;
 	uint32_t max_residency;
 	struct power_params *pwr_params;
-	bool vetoed = false;
-	bool window_veto = false;
 
 	pred->tick_veto = false;
 	pred->expected_us = 0;
 
-	if (lpm_disallowed(sleep_us, dev->cpu, cpu))
-		goto done_select;
+	if (lpm_disallowed(sleep_us, dev->cpu, cpu) || cpu->nlevels < 2)
+		return 0;
 
 	sleep_u32 = (uint32_t)min_t(s64, sleep_us, UINT_MAX);
-	next_wakeup_us = sleep_u32;
-	if (cpu->nlevels > 1)
-		deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency +
-			       cpu->levels[cpu->nlevels - 1].pwr.entry_latency +
-			       cpu->levels[cpu->nlevels - 1].pwr.exit_latency;
+	deep_min_res = cpu->levels[cpu->nlevels - 1].pwr.min_residency +
+		       cpu->levels[cpu->nlevels - 1].pwr.entry_latency +
+		       cpu->levels[cpu->nlevels - 1].pwr.exit_latency;
 
+	/*
+	 * Fast C0 gates before pm_qos_request_for_cpu() and
+	 * get_next_event_time(): active burst window, sleep shorter than
+	 * C1 break-even/120Hz frame floor, and per-CPU TEO history veto.
+	 * Skipping msm_pm_set_timer() on C0 is safe because event_timer.c
+	 * already arms HRTIMER_MODE_ABS_PINNED which WFI never stops.
+	 */
+	{
+		struct power_params *c1 = &cpu->levels[1].pwr;
+		uint32_t c1_overhead = c1->entry_latency + c1->exit_latency;
+		uint32_t c1_floor = max_t(uint32_t, c1->min_residency,
+					  cluster_min_sleep) + c1_overhead;
+
+		if (sleep_u32 < c1_floor) {
+			pred->expected_us = sleep_u32;
+			return 0;
+		}
+	}
+
+	if (READ_ONCE(prediction) && !cpu_isolated(dev->cpu)) {
+		unsigned int win_us = READ_ONCE(active_window_us);
+
+		if (win_us) {
+			u64 last = READ_ONCE(lpm_burst[cidx].last_short_ns);
+			u64 now = ktime_get_mono_fast_ns();
+
+			if (last && (s64)(now - last) <
+			    (s64)win_us * NSEC_PER_USEC) {
+				pred->expected_us = sleep_u32;
+				return 0;
+			}
+		}
+		if (lpm_pred_short_count(pred, deep_min_res) >=
+		    clamp_t(unsigned int, READ_ONCE(pred_short_thresh),
+			    1U, LPM_HIST_LEN)) {
+#ifdef CONFIG_NO_HZ_COMMON
+			if (!tick_nohz_tick_stopped() &&
+			    deep_min_res && sleep_u32 > deep_min_res * 2 &&
+			    pred->quiet_ticks < LPM_HIST_LEN) {
+				*stop_tick = false;
+				pred->tick_veto = true;
+			}
+#endif
+			pred->expected_us = sleep_u32;
+			if ((pred->tick_veto || !*stop_tick) &&
+			    next_tick_us && next_tick_us < pred->expected_us)
+				pred->expected_us = next_tick_us;
+			return 0;
+		}
+	}
+
+	latency_us = pm_qos_request_for_cpu(PM_QOS_CPU_DMA_LATENCY, dev->cpu);
+	next_wakeup_us = sleep_u32;
 	idx_restrict = cpu->nlevels + 1;
 	next_event_us = (uint32_t)min_t(s64,
 			max_t(s64, ktime_to_us(get_next_event_time(dev->cpu)), 0),
@@ -256,35 +293,6 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		if (latency_us < lvl_latency_us)
 			break;
 
-		/*
-		 * Cross-CPU active-burst window + per-CPU TEO rolling history:
-		 * keep C0 WFI across all non-isolated cores during active IPC,
-		 * Binder, or app-launch bursts (avoiding cold-core C1 migration
-		 * stalls) while letting Doze/idle enter C1 after active_window_us
-		 * with zero extra tick-veto storms.
-		 */
-		if (i > 0 && READ_ONCE(prediction) &&
-		    !cpu_isolated(dev->cpu)) {
-			unsigned int win_us = READ_ONCE(active_window_us);
-
-			if (win_us) {
-				u64 last = (u64)atomic64_read(&lpm_burst.last_short_ns);
-				u64 now = ktime_get_mono_fast_ns();
-
-				if (last && (s64)(now - last) <
-				    (s64)win_us * NSEC_PER_USEC) {
-					window_veto = true;
-					break;
-				}
-			}
-			if (lpm_pred_short_count(pred, deep_min_res) >=
-			    clamp_t(unsigned int, READ_ONCE(pred_short_thresh),
-				    1U, LPM_HIST_LEN)) {
-				vetoed = true;
-				break;
-			}
-		}
-
 		calculate_next_wakeup(&next_wakeup_us, next_event_us,
 				      i > 0 ? pwr_params->entry_latency + lvl_latency_us :
 					      lvl_latency_us,
@@ -292,7 +300,7 @@ static int cpu_power_select(struct cpuidle_device *dev,
 
 		if (i > 0 && next_wakeup_us <
 		    max_t(uint32_t, pwr_params->min_residency,
-			  READ_ONCE(deep_min_sleep_us)))
+			  cluster_min_sleep))
 			break;
 
 		if (i >= idx_restrict)
@@ -300,43 +308,18 @@ static int cpu_power_select(struct cpuidle_device *dev,
 
 		best_level = i;
 
-		if (next_event_us && next_event_us < sleep_u32 &&
-		    next_event_us > lvl_latency_us && !i)
-			modified_time_us = next_event_us - lvl_latency_us;
-		else
-			modified_time_us = 0;
-
 		if (next_wakeup_us <= max_residency)
 			break;
 	}
-
-#ifdef CONFIG_NO_HZ_COMMON
-	/*
-	 * When vetoing C1 on a long timer sleep (> 2x deep_min_res), retain
-	 * up to LPM_HIST_LEN ticks to drain the short-sleep history and
-	 * re-enter C1 promptly once the core goes quiet.
-	 */
-	if (vetoed && !window_veto && !tick_nohz_tick_stopped() &&
-	    deep_min_res && sleep_u32 > deep_min_res * 2 &&
-	    pred->quiet_ticks < LPM_HIST_LEN) {
-		*stop_tick = false;
-		pred->tick_veto = true;
-	}
-#endif
 
 	if (next_event_us && next_event_us < sleep_u32)
 		pred->expected_us = next_event_us;
 	else
 		pred->expected_us = sleep_u32;
 
-	if ((pred->tick_veto || !*stop_tick) &&
-	    next_tick_us && next_tick_us < pred->expected_us)
+	if (!*stop_tick && next_tick_us && next_tick_us < pred->expected_us)
 		pred->expected_us = next_tick_us;
 
-	if (modified_time_us)
-		msm_pm_set_timer(modified_time_us);
-
-done_select:
 	trace_cpu_power_select(best_level,
 			(u32)clamp_t(s64, sleep_us, 0, UINT_MAX),
 			latency_us, next_event_us);
@@ -714,27 +697,30 @@ static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 				next_tick_us, stop_tick);
 }
 
-static inline void lpm_note_short_wake(void)
+static inline void lpm_note_short_wake(int cpu)
 {
 	unsigned int win_us = READ_ONCE(active_window_us);
+	struct lpm_burst_state *cb = &lpm_burst[lpm_cluster_idx(cpu)];
 	u64 now, prev, burst;
 
 	if (!win_us)
 		return;
 	now = ktime_get_mono_fast_ns();
-	burst = (u64)atomic64_read(&lpm_burst.last_short_ns);
-	/* Keep the shared line read-mostly while a burst window is fresh. */
+	burst = READ_ONCE(cb->last_short_ns);
+	/* Keep the cluster line read-mostly while a burst window is fresh. */
 	if (burst && (s64)(now - burst) < (s64)(500U * NSEC_PER_USEC))
 		return;
 	if (!READ_ONCE(burst_confirm)) {
-		atomic64_set(&lpm_burst.last_short_ns, (s64)now);
+		WRITE_ONCE(cb->last_short_ns, now);
 		return;
 	}
-	prev = (u64)atomic64_read(&lpm_burst.prev_short_ns);
-	atomic64_set(&lpm_burst.prev_short_ns, (s64)now);
-	/* Require 2 short wakes within active_window_us (ignores lone Doze wakes). */
-	if (prev && (s64)(now - prev) < (s64)win_us * NSEC_PER_USEC)
-		atomic64_set(&lpm_burst.last_short_ns, (s64)now);
+	prev = READ_ONCE(cb->prev_short_ns);
+	/* Require 2 short wakes within active_window_us without bouncing prev. */
+	if (prev && (s64)(now - prev) < (s64)win_us * NSEC_PER_USEC) {
+		WRITE_ONCE(cb->last_short_ns, now);
+		return;
+	}
+	WRITE_ONCE(cb->prev_short_ns, now);
 }
 
 static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
@@ -764,7 +750,7 @@ static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)
 	    measured_us < deep_min_res &&
 	    (measured_us < (deep_min_res >> 1) ||
 	     (expected_us && measured_us + 250 < expected_us)))
-		lpm_note_short_wake();
+		lpm_note_short_wake(dev->cpu);
 
 	if (idx > 0) {
 		pred->quiet_ticks = 0;
@@ -806,7 +792,6 @@ static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 		struct cpuidle_driver *drv, int idx)
 {
 	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
-	struct lpm_pred_data *pred = this_cpu_ptr(&lpm_pred);
 	const struct cpumask *cpumask;
 	ktime_t start;
 	uint64_t start_time, end_time;
@@ -821,10 +806,6 @@ static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 	if (unlikely(!cpu || idx == 0)) {
 		if (!need_resched())
 			wfi();
-		if (unlikely(pred->hrtimer_armed)) {
-			hrtimer_try_to_cancel(this_cpu_ptr(&lpm_hrtimer));
-			pred->hrtimer_armed = false;
-		}
 		return idx;
 	}
 
@@ -845,10 +826,6 @@ static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 	success = (ret == 0);
 
 exit:
-	if (unlikely(pred->hrtimer_armed)) {
-		hrtimer_try_to_cancel(this_cpu_ptr(&lpm_hrtimer));
-		pred->hrtimer_armed = false;
-	}
 	end_time = ktime_to_ns(ktime_get());
 	lpm_stats_cpu_exit(idx, end_time, success);
 
@@ -1142,12 +1119,7 @@ static const struct platform_s2idle_ops lpm_s2idle_ops = {
 static int lpm_probe(struct platform_device *pdev)
 {
 	int ret;
-	unsigned int cpu;
 	struct kobject *module_kobj = NULL;
-
-	for_each_possible_cpu(cpu)
-		hrtimer_init(per_cpu_ptr(&lpm_hrtimer, cpu), CLOCK_MONOTONIC,
-			     HRTIMER_MODE_REL);
 
 	get_online_cpus();
 	lpm_root_node = lpm_of_parse_cluster(pdev);

@@ -473,6 +473,15 @@ ktime_t get_next_event_time(int cpu)
 	struct event_timer_info *event;
 	ktime_t next_event = ns_to_ktime(0);
 
+	/*
+	 * timerqueue_add() only runs on event->cpu via create_timer_smp(), so
+	 * with IRQs disabled on this CPU a NULL next pointer cannot race with
+	 * an insertion (concurrent removals only keep it NULL or replace it).
+	 */
+	if (irqs_disabled() && cpu == smp_processor_id() &&
+	    !READ_ONCE(per_cpu(timer_head, cpu).next))
+		return next_event;
+
 	spin_lock_irqsave(&event_timer_lock, flags);
 	next = timerqueue_getnext(&per_cpu(timer_head, cpu));
 	event = container_of(next, struct event_timer_info, node);

@@ -90,32 +90,44 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 		const struct cpumask *cpu, int child_idx, bool from_idle,
 		int64_t time);
 
-static bool print_parsed_dt;
+static bool print_parsed_dt __read_mostly;
 module_param_named(print_parsed_dt, print_parsed_dt, bool, 0664);
 
-static bool sleep_disabled;
+static bool sleep_disabled __read_mostly;
 module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
 
-static bool prediction = true;
+static bool prediction __read_mostly = true;
 module_param_named(prediction, prediction, bool, 0664);
 
-static unsigned int pred_short_thresh = 4;
+static unsigned int pred_short_thresh __read_mostly = 4;
 module_param_named(pred_short_thresh, pred_short_thresh, uint, 0664);
 
-static unsigned int pred_long_thresh = 2;
+static unsigned int pred_long_thresh __read_mostly = 2;
 module_param_named(pred_long_thresh, pred_long_thresh, uint, 0664);
 
-static unsigned int active_window_us = 2000;
+static unsigned int active_window_us __read_mostly = 2000;
 module_param_named(active_window_us, active_window_us, uint, 0664);
 
-static bool burst_confirm = true;
+static bool burst_confirm __read_mostly = true;
 module_param_named(burst_confirm, burst_confirm, bool, 0664);
 
-static atomic64_t lpm_prev_short_ns = ATOMIC64_INIT(0);
-static atomic64_t lpm_last_short_ns = ATOMIC64_INIT(0);
-
-static unsigned int deep_min_sleep_us = 0;
+static unsigned int deep_min_sleep_us __read_mostly = 6000;
 module_param_named(deep_min_sleep_us, deep_min_sleep_us, uint, 0664);
+
+/*
+ * Keep prev_short_ns and last_short_ns together on a dedicated SMP cache line
+ * (away from read-mostly module_params) since lpm_note_short_wake() updates
+ * both together.
+ */
+struct lpm_burst_state {
+	atomic64_t prev_short_ns;
+	atomic64_t last_short_ns;
+} ____cacheline_aligned_in_smp;
+
+static struct lpm_burst_state lpm_burst __cacheline_aligned_in_smp = {
+	.prev_short_ns = ATOMIC64_INIT(0),
+	.last_short_ns = ATOMIC64_INIT(0),
+};
 
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
@@ -256,7 +268,7 @@ static int cpu_power_select(struct cpuidle_device *dev,
 			unsigned int win_us = READ_ONCE(active_window_us);
 
 			if (win_us) {
-				u64 last = (u64)atomic64_read(&lpm_last_short_ns);
+				u64 last = (u64)atomic64_read(&lpm_burst.last_short_ns);
 				u64 now = ktime_get_mono_fast_ns();
 
 				if (last && (s64)(now - last) <
@@ -710,19 +722,19 @@ static inline void lpm_note_short_wake(void)
 	if (!win_us)
 		return;
 	now = ktime_get_mono_fast_ns();
-	burst = (u64)atomic64_read(&lpm_last_short_ns);
+	burst = (u64)atomic64_read(&lpm_burst.last_short_ns);
 	/* Keep the shared line read-mostly while a burst window is fresh. */
 	if (burst && (s64)(now - burst) < (s64)(500U * NSEC_PER_USEC))
 		return;
 	if (!READ_ONCE(burst_confirm)) {
-		atomic64_set(&lpm_last_short_ns, (s64)now);
+		atomic64_set(&lpm_burst.last_short_ns, (s64)now);
 		return;
 	}
-	prev = (u64)atomic64_read(&lpm_prev_short_ns);
-	atomic64_set(&lpm_prev_short_ns, (s64)now);
+	prev = (u64)atomic64_read(&lpm_burst.prev_short_ns);
+	atomic64_set(&lpm_burst.prev_short_ns, (s64)now);
 	/* Require 2 short wakes within active_window_us (ignores lone Doze wakes). */
 	if (prev && (s64)(now - prev) < (s64)win_us * NSEC_PER_USEC)
-		atomic64_set(&lpm_last_short_ns, (s64)now);
+		atomic64_set(&lpm_burst.last_short_ns, (s64)now);
 }
 
 static void lpm_cpuidle_reflect(struct cpuidle_device *dev, int idx)

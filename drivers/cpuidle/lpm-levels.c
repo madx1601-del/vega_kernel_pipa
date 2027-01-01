@@ -201,8 +201,8 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	struct lpm_pred_data *pred = this_cpu_ptr(&lpm_pred);
 	int best_level = 0;
 	int cidx = lpm_cluster_idx(dev->cpu);
-	uint32_t cluster_min_sleep = READ_ONCE(cidx ? big_min_sleep_us :
-						      deep_min_sleep_us);
+	uint32_t cluster_min_sleep = cidx ? READ_ONCE(big_min_sleep_us) :
+					    READ_ONCE(deep_min_sleep_us);
 	uint32_t latency_us = 0;
 	uint32_t next_event_us = 0;
 	uint32_t sleep_u32;

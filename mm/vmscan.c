@@ -1151,27 +1151,18 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 		page = lru_to_page(page_list);
 		list_del(&page->lru);
 
-		if (!trylock_page(page)) {
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_trylock);
+		if (!trylock_page(page))
 			goto keep;
-		}
 
 		VM_BUG_ON_PAGE(PageActive(page), page);
 
 		sc->nr_scanned++;
 
-		if (unlikely(!page_evictable(page))) {
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_unevict);
+		if (unlikely(!page_evictable(page)))
 			goto activate_locked;
-		}
 
-		if (!sc->may_unmap && page_mapped(page)) {
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_no_unmap);
+		if (!sc->may_unmap && page_mapped(page))
 			goto keep_locked;
-		}
 
 		/* Double the slab pressure for mapped and swapcache pages */
 		if ((page_mapped(page) || PageSwapCache(page)) &&
@@ -1254,8 +1245,6 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 			    PageReclaim(page) &&
 			    test_bit(PGDAT_WRITEBACK, &pgdat->flags)) {
 				nr_immediate++;
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_wb12);
 				goto activate_locked;
 
 			/* Case 2 above */
@@ -1274,8 +1263,6 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 				 */
 				SetPageReclaim(page);
 				nr_writeback++;
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_wb12);
 				goto activate_locked;
 
 			/* Case 3 above */
@@ -1293,13 +1280,9 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 
 		switch (references) {
 		case PAGEREF_ACTIVATE:
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_ref_act);
 			goto activate_locked;
 		case PAGEREF_KEEP:
 			nr_ref_keep++;
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_ref_keep);
 			goto keep_locked;
 		case PAGEREF_RECLAIM:
 		case PAGEREF_RECLAIM_CLEAN:
@@ -1313,18 +1296,12 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 		 */
 		if (PageAnon(page) && PageSwapBacked(page)) {
 			if (!PageSwapCache(page)) {
-				if (!(sc->gfp_mask & __GFP_IO)) {
-					if (lru_gen_enabled() && !page_is_file_cache(page))
-						this_cpu_inc(lru_gen_diag.rej_a_no_gfpio);
+				if (!(sc->gfp_mask & __GFP_IO))
 					goto keep_locked;
-				}
 				if (PageTransHuge(page)) {
 					/* cannot split THP, skip it */
-					if (!can_split_huge_page(page, NULL)) {
-						if (lru_gen_enabled() && !page_is_file_cache(page))
-							this_cpu_inc(lru_gen_diag.rej_a_thp_split);
+					if (!can_split_huge_page(page, NULL))
 						goto activate_locked;
-					}
 					/*
 					 * Split pages without a PMD map right
 					 * away. Chances are some or all of the
@@ -1332,33 +1309,21 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 					 */
 					if (!compound_mapcount(page) &&
 					    split_huge_page_to_list(page,
-								    page_list)) {
-						if (lru_gen_enabled() && !page_is_file_cache(page))
-							this_cpu_inc(lru_gen_diag.rej_a_thp_split);
+								    page_list))
 						goto activate_locked;
-					}
 				}
 				if (!add_to_swap(page)) {
-					if (!PageTransHuge(page)) {
-						if (lru_gen_enabled() && !page_is_file_cache(page))
-							this_cpu_inc(lru_gen_diag.rej_a_add_swap);
+					if (!PageTransHuge(page))
 						goto activate_locked;
-					}
 					/* Fallback to swap normal pages */
 					if (split_huge_page_to_list(page,
-								    page_list)) {
-						if (lru_gen_enabled() && !page_is_file_cache(page))
-							this_cpu_inc(lru_gen_diag.rej_a_thp_split);
+								    page_list))
 						goto activate_locked;
-					}
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 					count_vm_event(THP_SWPOUT_FALLBACK);
 #endif
-					if (!add_to_swap(page)) {
-						if (lru_gen_enabled() && !page_is_file_cache(page))
-							this_cpu_inc(lru_gen_diag.rej_a_add_swap);
+					if (!add_to_swap(page))
 						goto activate_locked;
-					}
 				}
 
 				may_enter_fs = 1;
@@ -1368,11 +1333,8 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 			}
 		} else if (unlikely(PageTransHuge(page))) {
 			/* Split file THP */
-			if (split_huge_page_to_list(page, page_list)) {
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_thp_split);
+			if (split_huge_page_to_list(page, page_list))
 				goto keep_locked;
-			}
 		}
 
 		/*
@@ -1389,8 +1351,6 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 				nr_unmap_fail++;
 				if (!was_swapbacked && PageSwapBacked(page))
 					nr_lazyfree_fail++;
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_unmap_fail);
 				goto activate_locked;
 			}
 		}
@@ -1421,21 +1381,12 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 				goto activate_locked;
 			}
 
-			if (references == PAGEREF_RECLAIM_CLEAN) {
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_dirty_def);
+			if (references == PAGEREF_RECLAIM_CLEAN)
 				goto keep_locked;
-			}
-			if (!may_enter_fs) {
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_dirty_def);
+			if (!may_enter_fs)
 				goto keep_locked;
-			}
-			if (!sc->may_writepage) {
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_dirty_def);
+			if (!sc->may_writepage)
 				goto keep_locked;
-			}
 
 			/*
 			 * Page is dirty. Flush the TLB if a writable entry
@@ -1443,43 +1394,25 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 			 * starts and then write it out here.
 			 */
 			try_to_unmap_flush_dirty();
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.pageout_anon);
 			switch (pageout(page, mapping, sc)) {
 			case PAGE_KEEP:
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_po_keep);
 				goto keep_locked;
 			case PAGE_ACTIVATE:
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_po_act);
 				goto activate_locked;
 			case PAGE_SUCCESS:
-				if (PageWriteback(page)) {
-					if (lru_gen_enabled() && !page_is_file_cache(page))
-						this_cpu_inc(lru_gen_diag.rej_a_po_succ_wb);
+				if (PageWriteback(page))
 					goto keep;
-				}
-				if (PageDirty(page)) {
-					if (lru_gen_enabled() && !page_is_file_cache(page))
-						this_cpu_inc(lru_gen_diag.rej_a_po_succ_wb);
+				if (PageDirty(page))
 					goto keep;
-				}
 
 				/*
 				 * A synchronous write - probably a ramdisk.  Go
 				 * ahead and try to reclaim the page.
 				 */
-				if (!trylock_page(page)) {
-					if (lru_gen_enabled() && !page_is_file_cache(page))
-						this_cpu_inc(lru_gen_diag.rej_a_po_succ_lk);
+				if (!trylock_page(page))
 					goto keep;
-				}
-				if (PageDirty(page) || PageWriteback(page)) {
-					if (lru_gen_enabled() && !page_is_file_cache(page))
-						this_cpu_inc(lru_gen_diag.rej_a_po_succ_wb);
+				if (PageDirty(page) || PageWriteback(page))
 					goto keep_locked;
-				}
 				mapping = page_mapping(page);
 			case PAGE_CLEAN:
 				; /* try to free the page below */
@@ -1508,11 +1441,8 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 		 * Otherwise, leave the page on the LRU so it is swappable.
 		 */
 		if (page_has_private(page)) {
-			if (!try_to_release_page(page, sc->gfp_mask)) {
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_rel_page);
+			if (!try_to_release_page(page, sc->gfp_mask))
 				goto activate_locked;
-			}
 			if (!mapping && page_count(page) == 1) {
 				unlock_page(page);
 				if (put_page_testzero(page))
@@ -1533,37 +1463,21 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 
 		if (PageAnon(page) && !PageSwapBacked(page)) {
 			/* follow __remove_mapping for reference */
-			if (!page_ref_freeze(page, 1)) {
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_lazyfree);
+			if (!page_ref_freeze(page, 1))
 				goto keep_locked;
-			}
 			if (PageDirty(page)) {
 				page_ref_unfreeze(page, 1);
-				if (lru_gen_enabled() && !page_is_file_cache(page))
-					this_cpu_inc(lru_gen_diag.rej_a_lazyfree);
 				goto keep_locked;
 			}
 
 			count_vm_event(PGLAZYFREED);
 			count_memcg_page_event(page, PGLAZYFREED);
-		} else if (!mapping || !__remove_mapping(mapping, page, !sc->proactive)) {
-			if (lru_gen_enabled() && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_rm_map);
+		} else if (!mapping || !__remove_mapping(mapping, page, !sc->proactive))
 			goto keep_locked;
-		}
 
 		unlock_page(page);
 free_it:
 		nr_reclaimed++;
-		if (lru_gen_enabled()) {
-			int t = page_is_file_cache(page);
-
-			if (current_is_kswapd())
-				this_cpu_inc(lru_gen_diag.recl_kswapd[t]);
-			else
-				this_cpu_inc(lru_gen_diag.recl_direct[t]);
-		}
 
 		/*
 		 * Is there need to periodically free_page_list? It would
@@ -3862,11 +3776,8 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc,
 	list_for_each_entry(page, &list, lru) {
 		if (PageWorkingset(page))
 			SetPageReferenced(page);
-		if (PageReclaim(page) && (PageDirty(page) || PageWriteback(page))) {
-			if (PageActive(page) && !page_is_file_cache(page))
-				this_cpu_inc(lru_gen_diag.rej_a_wb_clr);
+		if (PageReclaim(page) && (PageDirty(page) || PageWriteback(page)))
 			ClearPageActive(page);
-		}
 	}
 
 	spin_lock_irq(&lruvec->lru_lock);
@@ -4196,29 +4107,7 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		for (type = 0; type < ANON_AND_FILE; type++) {
 			sum.putback_next[type] += READ_ONCE(d->putback_next[type]);
 			sum.putback_active[type] += READ_ONCE(d->putback_active[type]);
-			sum.recl_kswapd[type] += READ_ONCE(d->recl_kswapd[type]);
-			sum.recl_direct[type] += READ_ONCE(d->recl_direct[type]);
 		}
-		sum.rej_a_trylock += READ_ONCE(d->rej_a_trylock);
-		sum.rej_a_unevict += READ_ONCE(d->rej_a_unevict);
-		sum.rej_a_no_unmap += READ_ONCE(d->rej_a_no_unmap);
-		sum.rej_a_wb12 += READ_ONCE(d->rej_a_wb12);
-		sum.rej_a_wb_clr += READ_ONCE(d->rej_a_wb_clr);
-		sum.rej_a_ref_act += READ_ONCE(d->rej_a_ref_act);
-		sum.rej_a_ref_keep += READ_ONCE(d->rej_a_ref_keep);
-		sum.rej_a_no_gfpio += READ_ONCE(d->rej_a_no_gfpio);
-		sum.rej_a_thp_split += READ_ONCE(d->rej_a_thp_split);
-		sum.rej_a_add_swap += READ_ONCE(d->rej_a_add_swap);
-		sum.rej_a_unmap_fail += READ_ONCE(d->rej_a_unmap_fail);
-		sum.rej_a_dirty_def += READ_ONCE(d->rej_a_dirty_def);
-		sum.rej_a_po_keep += READ_ONCE(d->rej_a_po_keep);
-		sum.rej_a_po_act += READ_ONCE(d->rej_a_po_act);
-		sum.rej_a_po_succ_wb += READ_ONCE(d->rej_a_po_succ_wb);
-		sum.rej_a_po_succ_lk += READ_ONCE(d->rej_a_po_succ_lk);
-		sum.rej_a_rel_page += READ_ONCE(d->rej_a_rel_page);
-		sum.rej_a_lazyfree += READ_ONCE(d->rej_a_lazyfree);
-		sum.rej_a_rm_map += READ_ONCE(d->rej_a_rm_map);
-		sum.pageout_anon += READ_ONCE(d->pageout_anon);
 	}
 
 	for (gen = 0; gen < MAX_NR_GENS; gen++) {
@@ -4238,8 +4127,6 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		"protected anon=%lu file=%lu\n"
 		"pick_ctrl anon=%lu file=%lu pick_anon_lag=%lu\n"
 		"evict_fix file_retry_inc=%lu fallback_to_anon=%lu fb_low_prio=%lu fb_min_gen=%lu file_skip_nonempty=%lu file_clamped_anon=%lu pb_next_a=%lu pb_next_f=%lu pb_act_a=%lu pb_act_f=%lu\n"
-		"rej_a trylock=%lu unevict=%lu no_unmap=%lu wb12=%lu wb_clr=%lu ref_act=%lu ref_keep=%lu no_gfpio=%lu thp_split=%lu add_swap=%lu unmap_fail=%lu dirty_def=%lu po_keep=%lu po_act=%lu po_succ_wb=%lu po_succ_lk=%lu rel_page=%lu lazyfree=%lu rm_map=%lu\n"
-		"recl pageout_a=%lu kswapd_a=%lu kswapd_f=%lu direct_a=%lu direct_f=%lu\n"
 		"age_node calls=%lu walks=%lu memcgs=%lu inc_max_seq=%lu\n"
 		"walk calls=%lu mms=%lu young=%lu look_around_young=%lu mm_count=%ld\n"
 		"root_seq min_anon=%lu min_file=%lu max=%lu\n"
@@ -4258,16 +4145,6 @@ static ssize_t lru_gen_diag_show(struct kobject *kobj,
 		sum.file_skip_nonempty, sum.file_clamped_anon,
 		sum.putback_next[LRU_GEN_ANON], sum.putback_next[LRU_GEN_FILE],
 		sum.putback_active[LRU_GEN_ANON], sum.putback_active[LRU_GEN_FILE],
-		sum.rej_a_trylock, sum.rej_a_unevict, sum.rej_a_no_unmap,
-		sum.rej_a_wb12, sum.rej_a_wb_clr, sum.rej_a_ref_act,
-		sum.rej_a_ref_keep, sum.rej_a_no_gfpio, sum.rej_a_thp_split,
-		sum.rej_a_add_swap, sum.rej_a_unmap_fail, sum.rej_a_dirty_def,
-		sum.rej_a_po_keep, sum.rej_a_po_act, sum.rej_a_po_succ_wb,
-		sum.rej_a_po_succ_lk, sum.rej_a_rel_page, sum.rej_a_lazyfree,
-		sum.rej_a_rm_map,
-		sum.pageout_anon,
-		sum.recl_kswapd[LRU_GEN_ANON], sum.recl_kswapd[LRU_GEN_FILE],
-		sum.recl_direct[LRU_GEN_ANON], sum.recl_direct[LRU_GEN_FILE],
 		sum.age_node_calls, sum.age_node_walks, sum.age_node_memcgs,
 		sum.inc_max_seq_cnt,
 		sum.walk_calls, sum.walk_mms, sum.walk_young,

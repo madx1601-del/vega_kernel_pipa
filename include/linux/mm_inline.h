@@ -68,28 +68,6 @@ struct lru_gen_diag_pcpu {
 	unsigned long file_clamped_anon;
 	unsigned long putback_next[ANON_AND_FILE];
 	unsigned long putback_active[ANON_AND_FILE];
-	unsigned long rej_a_trylock;
-	unsigned long rej_a_unevict;
-	unsigned long rej_a_no_unmap;
-	unsigned long rej_a_wb12;
-	unsigned long rej_a_wb_clr;
-	unsigned long rej_a_ref_act;
-	unsigned long rej_a_ref_keep;
-	unsigned long rej_a_no_gfpio;
-	unsigned long rej_a_thp_split;
-	unsigned long rej_a_add_swap;
-	unsigned long rej_a_unmap_fail;
-	unsigned long rej_a_dirty_def;
-	unsigned long rej_a_po_keep;
-	unsigned long rej_a_po_act;
-	unsigned long rej_a_po_succ_wb;
-	unsigned long rej_a_po_succ_lk;
-	unsigned long rej_a_rel_page;
-	unsigned long rej_a_lazyfree;
-	unsigned long rej_a_rm_map;
-	unsigned long pageout_anon;
-	unsigned long recl_kswapd[ANON_AND_FILE];
-	unsigned long recl_direct[ANON_AND_FILE];
 };
 
 DECLARE_PER_CPU(struct lru_gen_diag_pcpu, lru_gen_diag);

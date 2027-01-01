@@ -8,6 +8,7 @@
 #include <linux/overflow.h>
 #include <linux/prefetch.h>
 #include <linux/cpuhotplug.h>
+#include <linux/arch_topology.h>
 #include <uapi/linux/sched/types.h>
 
 #include <trace/events/erofs.h>
@@ -943,11 +944,17 @@ static void z_erofs_decompress_kickoff(struct z_erofs_decompressqueue *io,
 	/* Use (kthread_)work decompression for atomic contexts only */
 	if (!in_task() || irqs_disabled() || rcu_read_lock_any_held()) {
 #ifdef CONFIG_EROFS_FS_PCPU_KTHREAD
-		struct kthread_worker *worker;
+		unsigned int cpu = raw_smp_processor_id();
+		struct kthread_worker *worker = NULL;
 
 		rcu_read_lock();
-		worker = rcu_dereference(
-				z_erofs_pcpu_workers[raw_smp_processor_id()]);
+		/*
+		 * Route Little-core cold reads (capacity < 768 on SM8250) to
+		 * the unbound high-priority workqueue so Big/Prime cores can
+		 * decompress instead of pinning at nice -10 on Little.
+		 */
+		if (topology_get_cpu_scale(cpu) >= 768)
+			worker = rcu_dereference(z_erofs_pcpu_workers[cpu]);
 		if (!worker || READ_ONCE(worker->current_work) != NULL) {
 			INIT_WORK(&io->u.work, z_erofs_decompressqueue_work);
 			queue_work(z_erofs_workqueue, &io->u.work);

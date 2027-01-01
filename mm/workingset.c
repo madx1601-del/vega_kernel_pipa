@@ -224,7 +224,8 @@ static void *lru_gen_eviction(struct page *page)
 	int type = page_is_file_cache(page);
 	int delta = hpage_nr_pages(page);
 	int refs = page_lru_refs(page);
-	int tier = lru_tier_from_refs(refs);
+	bool workingset = PageWorkingset(page);
+	int tier = lru_tier_from_refs(refs, workingset);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
@@ -243,7 +244,7 @@ static void *lru_gen_eviction(struct page *page)
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 	this_cpu_add(lru_gen_diag.evicted[type], delta);
 
-	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, !!refs);
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, workingset);
 }
 
 static void lru_gen_refault(struct page *page, void *shadow)
@@ -279,17 +280,24 @@ static void lru_gen_refault(struct page *page, void *shadow)
 		goto unlock;
 
 	hist = lru_hist_from_seq(token >> LRU_REFS_WIDTH);
-	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + workingset;
-	tier = lru_tier_from_refs(refs);
+	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + 1;
+	tier = lru_tier_from_refs(refs, workingset);
 
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
 	this_cpu_add(lru_gen_diag.refaulted[type], delta);
 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT, delta);
 
-	if (lru_gen_in_fault() || refs == BIT(LRU_REFS_WIDTH)) {
+	/* see lru_cache_add() where SetPageActive() will be called */
+	if (lru_gen_in_fault())
+		mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+
+	if (workingset) {
 		SetPageWorkingset(page);
 		this_cpu_add(lru_gen_diag.restored[type], delta);
 		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
+	} else {
+		set_mask_bits(&page->flags, LRU_REFS_MASK,
+			      (refs - 1UL) << LRU_REFS_PGOFF);
 	}
 unlock:
 	rcu_read_unlock();

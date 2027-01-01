@@ -382,20 +382,18 @@ static void page_inc_refs(struct page *page)
 
 	if (PageUnevictable(page))
 		return;
+	/* see LRU_REFS_FLAGS in mmzone.h */
 	if (!PageReferenced(page)) {
-		SetPageReferenced(page);
-		return;
-	}
-	if (!PageWorkingset(page)) {
-		SetPageWorkingset(page);
+		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
 		return;
 	}
 	do {
-		new_flags = old_flags & LRU_REFS_MASK;
-		if (new_flags == LRU_REFS_MASK)
-			break;
-		new_flags += BIT(LRU_REFS_PGOFF);
-		new_flags |= old_flags & ~LRU_REFS_MASK;
+		if ((old_flags & LRU_REFS_MASK) == LRU_REFS_MASK) {
+			if (!PageWorkingset(page))
+				SetPageWorkingset(page);
+			return;
+		}
+		new_flags = old_flags + BIT(LRU_REFS_PGOFF);
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags &&
 		 (old_flags = READ_ONCE(page->flags), true));
 }

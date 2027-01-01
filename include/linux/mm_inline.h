@@ -97,18 +97,20 @@ static inline int lru_hist_from_seq(unsigned long seq)
 	return seq % NR_HIST_GENS;
 }
 
-static inline int lru_tier_from_refs(int refs)
+static inline int lru_tier_from_refs(int refs, bool workingset)
 {
 	VM_WARN_ON_ONCE(refs > BIT(LRU_REFS_WIDTH));
-	return order_base_2(refs + 1);
+	/* see LRU_REFS_FLAGS in mmzone.h */
+	return workingset ? MAX_NR_TIERS - 1 : order_base_2(refs);
 }
 
 static inline int page_lru_refs(struct page *page)
 {
 	unsigned long flags = READ_ONCE(page->flags);
-	bool workingset = !!(flags & BIT(PG_workingset));
 
-	return ((flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF) + workingset;
+	if (!(flags & BIT(PG_referenced)))
+		return 0;
+	return ((flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF) + 1;
 }
 
 static inline int page_lru_gen(struct page *page)
@@ -181,6 +183,35 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
 	}
 }
 
+static inline unsigned long lru_gen_page_seq(struct lruvec *lruvec,
+					     struct page *page,
+					     bool reclaiming)
+{
+	int gen;
+	int type = page_is_file_cache(page);
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	unsigned long max_seq = READ_ONCE(lrugen->max_seq);
+	unsigned long min_seq = READ_ONCE(lrugen->min_seq[type]);
+
+	/*
+	 * Distribute pages across MAX_NR_GENS using PG_active, PG_workingset,
+	 * and PG_referenced (upstream v6.14 lru_gen_folio_seq semantics).
+	 */
+	if (PageActive(page))
+		gen = MIN_NR_GENS - PageWorkingset(page);
+	else if (reclaiming)
+		gen = MAX_NR_GENS;
+	else if ((type == LRU_GEN_ANON && !PageSwapCache(page)) ||
+		 (PageReclaim(page) && (PageDirty(page) || PageWriteback(page))))
+		gen = MIN_NR_GENS;
+	else
+		gen = MAX_NR_GENS - PageWorkingset(page);
+
+	if (max_seq + 1 <= gen)
+		return min_seq;
+	return max(max_seq - gen + 1, min_seq);
+}
+
 static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page,
 				    bool reclaiming)
 {
@@ -199,14 +230,7 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page,
 	if (PageUnevictable(page))
 		return false;
 
-	if (PageActive(page))
-		seq = lrugen->max_seq;
-	else if ((type == LRU_GEN_ANON && !PageSwapCache(page)) ||
-		 (PageReclaim(page) && (PageDirty(page) || PageWriteback(page))))
-		seq = lrugen->min_seq[type] + 1;
-	else
-		seq = lrugen->min_seq[type];
-
+	seq = lru_gen_page_seq(lruvec, page, reclaiming);
 	gen = lru_gen_from_seq(seq);
 	flags = (gen + 1UL) << LRU_GEN_PGOFF;
 	set_mask_bits(&page->flags, LRU_GEN_MASK | BIT(PG_active), flags);

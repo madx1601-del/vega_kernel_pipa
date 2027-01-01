@@ -2918,7 +2918,10 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 					if (shadow)
 						workingset_refault(page, shadow);
 				}
-				lru_cache_add_anon(page);
+				if (lru_gen_enabled())
+					lru_cache_add(page);
+				else
+					lru_cache_add_anon(page);
 				swap_readpage(page, true);
 			}
 		} else {
@@ -3032,6 +3035,8 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	} else {
 		do_page_add_anon_rmap(page, vma, vmf->address, exclusive);
 		mem_cgroup_commit_charge(page, memcg, true, false);
+		if (lru_gen_enabled() && !PageActive(page) && !PageLRU(page))
+			SetPageReferenced(page);
 		activate_page(page);
 	}
 

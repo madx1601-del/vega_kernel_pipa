@@ -228,6 +228,9 @@ static void *lru_gen_eviction(struct page *page)
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
+	if (!mem_cgroup_disabled() && !memcg)
+		return NULL;
+
 	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH >
 		     BITS_PER_LONG - EVICTION_SHIFT);
 
@@ -314,7 +317,7 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 {
 	struct pglist_data *pgdat = page_pgdat(page);
 	struct mem_cgroup *memcg = page_memcg(page);
-	int memcgid = mem_cgroup_id(memcg);
+	int memcgid;
 	unsigned long eviction;
 	struct lruvec *lruvec;
 
@@ -323,9 +326,14 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 	VM_BUG_ON_PAGE(page_count(page), page);
 	VM_BUG_ON_PAGE(!PageLocked(page), page);
 
+	/* Uncharged swapcache readahead page (see mem_cgroup_swapout()). */
+	if (!mem_cgroup_disabled() && !memcg)
+		return NULL;
+
 	if (lru_gen_enabled())
 		return lru_gen_eviction(page);
 
+	memcgid = mem_cgroup_id(memcg);
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	eviction = atomic_long_inc_return(&lruvec->inactive_age);
 	eviction >>= bucket_order;
